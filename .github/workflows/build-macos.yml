@@ -1,0 +1,67 @@
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Test and package Apple Silicon
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      HF_HUB_OFFLINE: "1"
+      UV_NO_PROGRESS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.4"
+          enable-cache: false
+
+      - name: Install locked dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          uv sync --locked --managed-python --python 3.12.13 --no-build
+
+      - name: Run offline tests
+        run: .venv/bin/python -m pytest -q tests
+
+      - name: Package and verify the downloaded layout
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Third-party wheels may contain their upstream builder's /Users/runner.
+          # Use a unique home so the app's local path check remains meaningful.
+          build_home="$(mktemp -d "$RUNNER_TEMP/build-home.XXXXXXXX")"
+          HOME="$build_home" .venv/bin/python -I scripts/build_app.py --out dist
+          verify="$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")"
+          ditto -x -k dist/LiveSubtitle.zip "$verify"
+          app="$verify/LiveSubtitle.app"
+          codesign --verify --deep --strict "$app"
+          env -i HOME="$verify" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            "$app/Contents/MacOS/LiveSubtitle" --smoke-test
+          version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+          minos="$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")"
+          file="LiveSubtitle-${version}-macOS-arm64.zip"
+          mv dist/LiveSubtitle.zip "dist/$file"
+          echo "zip=dist/$file" >> "$GITHUB_OUTPUT"
+          {
+            printf '### %s\n\n' "$file"
+            printf 'Apple Silicon · macOS %s+ · 临时签名，未公证，模型需另下。\n\n' "$minos"
+            printf 'SHA-256 `%s`\n' "$(shasum -a 256 "dist/$file" | cut -d' ' -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.build.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

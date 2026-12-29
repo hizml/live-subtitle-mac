@@ -1,0 +1,21 @@
+[project]
+name = "live-subtitle"
+version = "0.7.1"
+description = "实时字幕翻译：系统音频 → Qwen3-ASR → Index-Translate → 置顶悬浮字幕窗"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=1.0",
+    "tqdm>=4.0",
+    "mlx==0.32.2",
+    "mlx-audio==0.5.0",
+    "mlx-lm>=0.25",
+    "numpy>=2.0",
+    "pyobjc-framework-Cocoa>=10.0",
+    "pyobjc-framework-quartz>=12.2.2",
+    "requests>=2.34.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
