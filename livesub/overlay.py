@@ -1,4 +1,4 @@
-"""悬浮字幕窗：毛玻璃 + roll-up 双段（上一段定格精修 / 当前段流式）。
+"""悬浮字幕窗：单句观影 / 双语学习 / 两段译文。
 
 交互设计：
 - 默认整条鼠标穿透；右缘竖条（全高、微透明）可拖动/双击
@@ -9,9 +9,41 @@
 import queue
 import time
 
-from .marquee import tail_page
+from .marquee import movie_page, tail_page
 
 UI_CALLS = queue.Queue()   # 跨线程 UI 回调，主线程定时器统一执行
+
+
+VIEW_MODES = (
+    ('movie', '观影 · 仅本句译文'),
+    ('study', '学习 · 双语对照'),
+    ('translation', '优先显示译文 · 保留上句'),
+)
+
+
+def view_preference(config):
+    """保留主动设置过的旧偏好。没有设置过的用户默认观影。"""
+    mode = config.get('view_mode')
+    if mode in (key for key, _ in VIEW_MODES):
+        return mode
+    if isinstance(config.get('translation_only'), bool):
+        return 'translation' if config['translation_only'] else 'study'
+    return 'movie'
+
+
+def display_lines(lines, mode):
+    """只改变可见内容，不动原始句槽，切换模式无需重识别或重翻。"""
+    pe, pz, ce, cz = (lines[k] for k in ('pe', 'pz', 'ce', 'cz'))
+    if mode == 'movie':
+        # 新句识别通常比翻译先到，在新译文就绪前保持上一条。若翻译
+        # 失败，管线会把带警告的原文放进 cz，仍然照常可读。
+        text = cz or pz
+        return dict(pe='', pz='', ce='正在翻译…' if ce and not text else '', cz=text)
+    if mode == 'translation':
+        return dict(pe='' if pz else pe, pz=pz, ce='' if cz else ce, cz=cz)
+    if cz and ce.removesuffix(' …') == cz:
+        ce = ''
+    return dict(pe=pe, pz=pz, ce=ce, cz=cz)
 
 
 def make_overlay(ui_q, args, slots):
@@ -29,6 +61,8 @@ def make_overlay(ui_q, args, slots):
         pass
     ov = Overlay()
     ov.interactive = False
+    if not getattr(args, 'view_mode', None):
+        args.view_mode = view_preference(vars(args))
 
     screen = NSScreen.mainScreen().frame()
     w = min(float(args.width), screen.size.width - 32)
@@ -116,7 +150,8 @@ def make_overlay(ui_q, args, slots):
     Y_PE = Y_PZ + ROW_PZ + 7
 
     def mklabel(kind, color):
-        tf = NSTextField.labelWithString_('')
+        tf = (NSTextField.wrappingLabelWithString_('') if kind == 'cz'
+              else NSTextField.labelWithString_(''))
         tf.setFont_(ov.fonts[kind])
         tf.setTextColor_(color)
         tf.setBackgroundColor_(NSColor.clearColor())
@@ -176,6 +211,34 @@ def make_overlay(ui_q, args, slots):
     ov._bg = NSColor.colorWithCalibratedWhite_alpha_(0.0, args.opacity)
     ov._tint = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.05, 0.13, 0.30, args.opacity + 0.03)
 
+    ov._layout = None
+    ov._movie_text = None
+
+    def layout(mode, multiline=False):
+        compact = mode == 'movie'
+        if ov._layout == (compact, multiline):
+            return
+        ov._layout = (compact, multiline)
+        # 观影只占一行，长句可展开到两行。保留底边坐标和手动拖动的位置。
+        row_height = ROW_CZ * (2 if multiline else 1)
+        height = Y_CZ + row_height + 12 if compact else hh_fixed
+        origin = panel.frame().origin
+        panel.setFrame_display_(NSMakeRect(origin.x, origin.y, w, height), False)
+        tint.setFrame_(NSMakeRect(0, 0, w, height))
+        handle.setFrame_display_(NSMakeRect(origin.x + w - hw, origin.y, hw, height), False)
+        grip.setFrameOrigin_(((hw - 4) / 2, (height - 40) / 2))
+        sep.setHidden_(compact)
+        for k in ('pe', 'pz'):
+            ov.labels[k].setHidden_(compact)
+        # 观影模式的 ce 仅承载状态提示，和译文不会同时出现。
+        y = (height - ROW_CE) / 2 if compact else Y_CE
+        ov.labels['ce'].setFrame_(NSMakeRect(PX, y, PW, ROW_CE))
+        current = ov.labels['cz']
+        current.setFrame_(NSMakeRect(PX, Y_CZ, PW, row_height))
+        current.setMaximumNumberOfLines_(2 if multiline else 1)
+        current.setLineBreakMode_(1 if multiline else 4)
+        ov._mq.clear()
+
     def toggleInteractive():
         try:
             ov.interactive = not ov.interactive
@@ -184,7 +247,8 @@ def make_overlay(ui_q, args, slots):
             if ov.interactive:
                 panel.makeKeyAndOrderFront_(None)   # 接管键盘（非激活=不抢别的App焦点）
                 ov.tint_view.setBackgroundColor_(ov._tint)
-                ov.labels['ce'].setStringValue_('✏️ 可选中模式：拖选文字 ⌘C 复制（双击字幕条右缘返回）')
+                if not ov._layout[0]:
+                    ov.labels['ce'].setStringValue_('✏️ 可选中模式：拖选文字 ⌘C 复制（双击字幕条右缘返回）')
             else:
                 panel.setBecomesKeyOnlyIfNeeded_(True)
                 panel.orderFrontRegardless()   # 退键盘，仍悬浮
@@ -194,6 +258,8 @@ def make_overlay(ui_q, args, slots):
     ov.toggleInteractive = toggleInteractive
 
     def show():
+        # 不把上次会话最后一句闪到本次预览或直播上。
+        show_state('')
         panel.orderFrontRegardless()
         handle.orderFrontRegardless()
 
@@ -269,12 +335,33 @@ def make_overlay(ui_q, args, slots):
     def show_state(text):
         """状态提示（加载进度/启动失败/语言切换）按阅读时间停留：字数÷阅读速度+眼球跳转，
         与字幕停留同一套人体常数。旧版只跳过当拍渲染，0.15s 后就被空槽覆盖——一闪即逝"""
+        ov._movie_text = None
+        layout(args.view_mode)
         for k in ('pe', 'pz', 'ce', 'cz'):
             ov.labels[k].setStringValue_('')
         ov.labels['ce'].setStringValue_(text)
         n = len([c for c in text if not c.isspace()])
         ov._state_hold_until = (float('inf') if not text.startswith('🌐')
                                 else time.time() + n / slots.READ_CPS + slots.DWELL_EYE)
+
+    def render_captions():
+        mode = args.view_mode
+        ln = display_lines(slots.lines(), mode)
+        if mode == 'movie':
+            # 同一译文不反复调用 AppKit 测宽、布局，尤其在停顿期间。
+            if ov._movie_text == (ln['ce'], ln['cz']):
+                return
+            page = movie_page(ln['cz'], PW - 10, lambda part: text_w(part, ov.fonts['cz']))
+            layout(mode, '\n' in page)
+            ov.labels['cz'].setStringValue_(page)
+            ov._movie_text = (ln['ce'], ln['cz'])
+        else:
+            ov._movie_text = None
+            layout(mode)
+            render_line('cz', ln['cz'], follow=True)
+        render_line('ce', ln['ce'], follow=True)
+        render_line('pe', ln['pe'])
+        render_line('pz', ln['pz'])
 
     class Poller(NSObject):
         def call_(self, _):
@@ -301,16 +388,9 @@ def make_overlay(ui_q, args, slots):
             # 状态提示的阅读时间内不渲染（事件照常入槽，期满一次性追上）
             if (not got_state and time.time() >= ov._state_hold_until
                     and not getattr(ov, 'interactive', False)):
-                slots.advance()
+                slots.advance(movie=args.view_mode == 'movie')
                 try:
-                    ln = slots.lines()
-                    # 行的职责决定滚动方式：当前段=正在说的话 → 尾随最新文字（定格后也留在
-                    # 句尾，不跳回句首重来一遍）；上一段=刚说完的整句 → 从句首慢滚供重读
-                    bilingual = not getattr(args, 'translation_only', False)
-                    render_line('pe', ln['pe'] if bilingual or not ln['pz'] else '')
-                    render_line('pz', ln['pz'])
-                    render_line('ce', ln['ce'] if bilingual or not ln['cz'] else '', follow=True)
-                    render_line('cz', ln['cz'], follow=True)
+                    render_captions()
                 except Exception as e:
                     print(f'[ui] render: {e}', flush=True)
             # 跨线程 UI 回调
@@ -326,6 +406,6 @@ def make_overlay(ui_q, args, slots):
 
     poller = Poller.alloc().init()
     timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-        0.15, poller, 'call:', None, True)
+        0.07, poller, 'call:', None, True)
     NSRunLoop.currentRunLoop().addTimer_forMode_(timer, 'kCFRunLoopCommonModes')
     return ov

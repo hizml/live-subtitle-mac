@@ -34,8 +34,7 @@ class FakeMT:
 
 def make_pipe(monkeypatch, **tuning):
     monkeypatch.setattr(P, 'load_config', lambda: {})   # 不读用户配置
-    args = SimpleNamespace(log=None, mt='2B', asr='fake', to='Chinese', mt_engine='local',
-                           api_base=None, api_key=None, api_model=None)
+    args = SimpleNamespace(log=None, mt='2B', asr='fake', to='Chinese')
     pipe = P.Pipeline(args, queue.Queue())
     for k, v in dict(tick_sec=0.005, converge_clause_sec=0.06, converge_tail_sec=0.06,
                      converge_force_sec=0.2, pending_settle_sec=0.02).items():
@@ -154,17 +153,23 @@ def test_same_model_refine_reuses_fast_translation(monkeypatch):
     assert mt.calls == ['A b.']                                      # 照常翻译
 
 
-def test_api_mode_refine_does_not_wait_for_gpu(monkeypatch):
-    """API 翻译不占 GPU 锁：识别在跑也不该让路（旧版 lk is not _nullctx() 恒真，白等 1s）"""
+def test_local_refine_uses_shared_gpu_lock(monkeypatch):
     pipe = make_pipe(monkeypatch)
-    pipe.args.mt_engine = 'api'
-    pipe.mt, pipe.mt_fast = FakeMT('api'), None
-    pipe._stream_waiting = 1                                         # 模拟识别正占着锁
-    threading.Thread(target=pipe._mt_worker, daemon=True).start()
-    t0 = time.time()
+    observed = []
+
+    class LocalMT(FakeMT):
+        def __call__(self, text):
+            observed.append(pipe._gpu_lock.locked())
+            return super().__call__(text)
+
+    pipe.mt = pipe.mt_fast = LocalMT()
     pipe.sent_q.put(('Hello.', 1))
-    assert pipe.ui_q.get(timeout=5) == ('fzh', '', 'api[Hello.]', 1)
-    assert time.time() - t0 < 0.6
+    with pipe._gpu_lock:
+        threading.Thread(target=pipe._mt_worker, daemon=True).start()
+        assert wait_until(pipe.sent_q.empty)
+        assert not pipe.mt.calls
+    assert pipe.ui_q.get(timeout=5) == ('fzh', '', '译[Hello.]', 1)
+    assert observed == [True]
 
 
 # ─── 断句后重新开窗：不丢识别滞后里的词 ───

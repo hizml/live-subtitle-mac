@@ -7,15 +7,16 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from .config import APP_SUPPORT, load_config, save_config
 from . import setup_ui
-from .models import LITE_MT, download_models, required_models
-from .overlay import UI_CALLS, make_overlay
+from .models import ASR_CHOICES, COREML_ASRS, LITE_MT, download_models, required_models
+from .overlay import UI_CALLS, VIEW_MODES, make_overlay, view_preference
 from .pipeline import Pipeline
 from .slots import DisplaySlots
 
-LANGS = [  # (菜单显示, prompt 用语言名) —— 源语言自动识别，只选目标
+LANGS = [  # (菜单显示, prompt 用语言名) —— 只选翻译目标
     ('中文', 'Chinese'),
     ('English', 'English'),
     ('日本語', 'Japanese'),
@@ -26,7 +27,17 @@ LANGS = [  # (菜单显示, prompt 用语言名) —— 源语言自动识别，
     ('Русский', 'Russian'),
 ]
 
+MT_CHOICES = (
+    ('本地轻量 · Hy-MT3 1.8B（默认）', LITE_MT),
+    ('本地实时 · Index 2B', '2B'),
+    ('本地精修 · 9B + 2B（约 23 GB 内存）', '9B'),
+)
+
 _PIPE = None
+
+
+def _language_menu_title(asr):
+    return '翻译到（仅识别英语）' if asr in COREML_ASRS else '翻译到（源语言自动识别）'
 
 
 def _is_subtitle_process(pid):
@@ -109,7 +120,7 @@ def run_menubar(args):
             _PIPE.on_failure = lambda: UI_CALLS.put(self.applyRunningState)
             _PIPE.on_translation_error = lambda failed: UI_CALLS.put(
                 lambda: self._translation_status(failed))
-            args.translation_only = bool(load_config().get('translation_only'))
+            args.view_mode = getattr(args, 'view_mode', None) or view_preference(load_config())
             self._slots = DisplaySlots(fuse_sec=_PIPE.T.slot_fuse_sec,
                                        zh_late_sec=_PIPE.T.zh_late_sec)
             self._overlay = make_overlay(ui_q, args, self._slots)
@@ -134,28 +145,48 @@ def run_menubar(args):
                 return it
 
             self._preview_item = command('预览字幕', 'preview:')
-            self._translation_item = command('优先显示译文', 'translationOnly:')
-            self._translation_item.setState_(int(args.translation_only))
+            views = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_('字幕显示', None, '')
+            view_menu = NSMenu.alloc().init()
+            self._views = {}
+            for i, (mode, title) in enumerate(VIEW_MODES):
+                it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, 'pickView:', '')
+                it.setTarget_(self)
+                it.setTag_(i)
+                it.setState_(int(mode == args.view_mode))
+                view_menu.addItem_(it)
+                self._views[mode] = it
+            views.setSubmenu_(view_menu)
+            menu.addItem_(views)
             menu.addItem_(NSMenuItem.separatorItem())
+            recognition = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_('语音识别', None, '')
+            choices = NSMenu.alloc().init()
+            self._recognizers = {}
+            for i, (title, spec) in enumerate(ASR_CHOICES):
+                it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, 'pickASR:', '')
+                it.setTarget_(self)
+                it.setTag_(i)
+                it.setState_(int(args.asr == spec))
+                choices.addItem_(it)
+                self._recognizers[spec] = it
+            recognition.setSubmenu_(choices)
+            menu.addItem_(recognition)
+
             # 翻译方式
             m = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_('翻译方式', None, '')
             sub = NSMenu.alloc().init()
             self._ways = {}
-            for title, tagv in [('本地实时 · 2B（推荐）', 2),
-                                ('本地轻量 · Hy-MT3 1.8B（试用）', 4),
-                                ('本地精修 · 9B + 2B（约 23 GB 内存）', 1),
-                                ('配置 API 翻译…', 3)]:
+            for i, (title, mt) in enumerate(MT_CHOICES):
                 it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, 'pickWay:', '')
                 it.setTarget_(self)
-                it.setTag_(tagv)
+                it.setTag_(i)
                 sub.addItem_(it)
-                self._ways[tagv] = it
+                self._ways[mt] = it
             m.setSubmenu_(sub)
             menu.addItem_(m)
 
             # 翻译目标语言（实时切换）
-            li = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                '翻译到（源语言自动识别）', None, '')
+            self._language_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                _language_menu_title(args.asr), None, '')
             lsub = NSMenu.alloc().init()
             self._langs = []
             for i, (disp, name) in enumerate(LANGS):
@@ -164,8 +195,8 @@ def run_menubar(args):
                 lm.setTag_(i)
                 lsub.addItem_(lm)
                 self._langs.append(lm)
-            li.setSubmenu_(lsub)
-            menu.addItem_(li)
+            self._language_item.setSubmenu_(lsub)
+            menu.addItem_(self._language_item)
             menu.addItem_(NSMenuItem.separatorItem())
             self._guide_item = command('使用指南与模型…', 'guide:')
             command('系统音频权限…', 'permissions:')
@@ -208,10 +239,16 @@ def run_menubar(args):
         def permissions_(self, _):
             setup_ui.open_permissions()
 
-        def translationOnly_(self, _):
-            args.translation_only = not args.translation_only
-            self._translation_item.setState_(int(args.translation_only))
-            save_config(dict(load_config(), translation_only=args.translation_only))
+        def pickView_(self, sender):
+            mode = VIEW_MODES[sender.tag()][0]
+            if mode == args.view_mode:
+                return
+            args.view_mode = mode
+            for key, it in self._views.items():
+                it.setState_(int(key == mode))
+            prefs = load_config()
+            prefs.pop('translation_only', None)
+            save_config(dict(prefs, view_mode=mode))
 
         def preview_(self, _):
             if _PIPE.running or self._busy():
@@ -284,10 +321,9 @@ def run_menubar(args):
             if not _PIPE.running:
                 return
             if failed:
-                detail = '请检查接口地址、模型和密钥' if args.mt_engine == 'api' else '请检查本地模型'
-                self._title.setTitle_('暂时显示原文 · ' + detail)
+                self._title.setTitle_('暂时显示原文 · 请检查本地模型')
             else:
-                self._title.setTitle_('系统音频 · ' + ('API 翻译' if args.mt_engine == 'api' else '本地翻译'))
+                self._title.setTitle_('系统音频 · 本地翻译')
 
         def applyRunningState(self):
             self._toggle.setEnabled_(True)
@@ -304,39 +340,35 @@ def run_menubar(args):
                     message, _PIPE.last_error = _PIPE.last_error, ''
                     AppHelper.callAfter(setup_ui.show_error, message)
 
+        def pickASR_(self, sender):
+            spec = ASR_CHOICES[sender.tag()][1]
+            if self._busy() or spec == args.asr:
+                return
+            needs = required_models(SimpleNamespace(asr=spec, mt=args.mt))
+            if _PIPE.running and needs and not setup_ui.confirm_download(needs):
+                return
+            was = _PIPE.switch_asr(spec)
+            self._language_item.setTitle_(_language_menu_title(spec))
+            for name, item in self._recognizers.items():
+                item.setState_(int(name == spec))
+            if was:
+                self.start_pipeline(approved=needs)
+
         def pickWay_(self, sender):
-            if self._busy():
+            mt = MT_CHOICES[sender.tag()][1]
+            if self._busy() or args.mt == mt:
                 return
-            t = sender.tag()
-            engine = 'api' if t == 3 else 'local'
-            needs = None
-            mt = {1: '9B', 4: LITE_MT}.get(t, '2B')
-            if engine == 'api':
-                credentials = setup_ui.request_api(args)
-                if not credentials:
-                    return
-            elif args.mt_engine == engine and args.mt == mt:
+            needs = required_models(SimpleNamespace(asr=args.asr, mt=mt))
+            if _PIPE.running and needs and not setup_ui.confirm_download(needs):
                 return
-            else:
-                from types import SimpleNamespace
-                needs = required_models(SimpleNamespace(mt=mt, asr=args.asr, mt_engine=engine))
-                if _PIPE.running and needs and not setup_ui.confirm_download(needs):
-                    return
-            was = _PIPE.switch_way(engine, mt)
-            if engine == 'api':
-                args.api_base, args.api_model, args.api_key = credentials
+            was = _PIPE.switch_way(mt)
             self._refresh_way_marks()
             if was:
                 self.start_pipeline(approved=needs)
 
         def _refresh_way_marks(self):
-            on, off = 1, 0
-            eng = getattr(_PIPE.args, 'mt_engine', 'local')
-            mt = getattr(_PIPE.args, 'mt', '9B')
-            self._ways[1].setState_(on if (eng == 'local' and mt == '9B') else off)
-            self._ways[2].setState_(on if (eng == 'local' and mt == '2B') else off)
-            self._ways[3].setState_(on if eng == 'api' else off)
-            self._ways[4].setState_(on if (eng == 'local' and mt == LITE_MT) else off)
+            for name, item in self._ways.items():
+                item.setState_(int(name == args.mt))
 
         def pickLang_(self, sender):
             disp, name = LANGS[sender.tag()]
@@ -374,6 +406,7 @@ def run_overlay_mode(args):
     _single_instance_guard()
     ui_q = queue.Queue()
     slots = DisplaySlots()
+    args.view_mode = getattr(args, 'view_mode', None) or view_preference(load_config())
     overlay = make_overlay(ui_q, args, slots)
     overlay.show()
     print('[ui] 悬浮字幕窗已显示（默认鼠标穿透；右缘可拖动；双击右缘切换可选中复制）', flush=True)
@@ -414,21 +447,22 @@ def main():
     ap = argparse.ArgumentParser(description='实时字幕翻译（本地）')
     ap.add_argument('--menubar', action='store_true', help='菜单栏 App 模式（打包双击）')
     ap.add_argument('--autostart', action='store_true', help='启动即开始监听')
-    ap.add_argument('--mt', default=None, help='本地翻译模型：9B / 2B / Hy-MT3 / 路径（缺省读配置文件）')
-    ap.add_argument('--asr', help='识别模型仓库名或本地目录')
+    ap.add_argument('--mt', help='本地翻译模型，首次默认 Hy-MT3，也可选 2B、9B 或本地路径')
+    ap.add_argument('--asr', help='识别模型仓库名或本地目录，首次默认 Parakeet Unified（仅英语），多语种请选 Qwen3-ASR')
     ap.add_argument('--to', help='目标语言（如 Chinese/English）')
     ap.add_argument('--picker', action='store_true', help='采集走系统共享选择器（保底）')
-    ap.add_argument('--mt-engine', choices=['local', 'api'], help='local=本地模型 / api=OpenAI兼容')
-    ap.add_argument('--api-base', help='API 地址（默认本机 mlx-serve）')
-    ap.add_argument('--api-key', help='API Key')
-    ap.add_argument('--api-model', help='模型名（不填自动探测）')
     ap.add_argument('--no-ui', action='store_true', help='纯终端输出')
     ap.add_argument('--log', help='字幕存档文件')
+    ap.add_argument('--view-mode', choices=[mode for mode, _ in VIEW_MODES],
+                    help='字幕显示模式，movie 观影 / study 双语学习 / translation 保留上句译文')
     ap.add_argument('--font-size', type=float, default=22)
     ap.add_argument('--width', type=float, default=980)
     ap.add_argument('--opacity', type=float, default=0.18, help='薄纱透明度（0=全透 1=不透）')
     ap.add_argument('--offset-y', type=float, default=150)
-    args = ap.parse_args()
+    args, unknown = ap.parse_known_args()
+    if unknown:
+        # 旧启动脚本可能带有敏感参数，避免把未知参数值写入终端或日志。
+        ap.error('包含不支持的参数，请运行 --help 查看当前选项。')
 
     if args.menubar:
         run_menubar(args)

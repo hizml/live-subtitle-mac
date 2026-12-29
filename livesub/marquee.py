@@ -22,3 +22,29 @@ def tail_page(text, avail, width_of, start=0):
         if width_of(text[s:]) <= avail:
             break
     return s
+
+
+def movie_page(text, avail, width_of):
+    """观影字幕保留当前句的最后两行，逐行填满，新增文字不反复改变首行。"""
+    text = ' '.join(text.split())
+    rows = []
+    while text and width_of(text) > avail:
+        # 整段测宽能正确处理字体回退和字符间距。最少消费一个字符。
+        lo, hi = 1, len(text)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if width_of(text[:mid]) <= avail:
+                lo = mid
+            else:
+                hi = mid
+        if lo < len(text) and text[lo - 1].isascii() and text[lo].isascii():
+            boundary = text.rfind(' ', 0, lo + 1)
+            if boundary > 0:
+                lo = boundary
+        if lo > 1 and text[lo:lo + 1] in ('。', '，', '、', '？', '！', '；', '：'):
+            lo -= 1
+        rows.append(text[:lo].rstrip())
+        text = text[lo:].lstrip()
+    if text:
+        rows.append(text)
+    return '\n'.join(rows[-2:])

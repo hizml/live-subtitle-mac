@@ -85,6 +85,11 @@ build_time_vars = {k: v.replace('@PYTHONHOME@', sys.prefix) if isinstance(v, str
         shutil.copyfile(path, dest)
     shutil.copyfile(SCRIPTS / 'bundle_entry.py', app / 'bundle_entry.py')
     shutil.copyfile(source / 'LICENSE', contents / 'Resources' / 'LICENSE.txt')
+    notices = contents / 'Resources' / 'ThirdParty'
+    notices.mkdir()
+    for name in ('README.md', 'pyobjc-core-LICENSE.txt', 'sentencepiece-LICENSE.txt',
+                 'tokenizers-LICENSE.txt'):
+        shutil.copyfile(source / 'third_party' / name, notices / name)
     return frameworks / lib
 
 
@@ -116,9 +121,11 @@ def build(app, source, identity):
                  NSAudioCaptureUsageDescription='采集本机播放的声音以识别语音并显示字幕。',
                  NSScreenCaptureUsageDescription='通过屏幕与系统音频录制权限获取播放声音，只处理音频。')
     (contents / 'Info.plist').write_bytes(plistlib.dumps(plist))
-    helper = contents / 'Helpers' / 'sccap'
-    run('xcrun', 'swiftc', '-O', '-parse-as-library', '-target', f'arm64-apple-macosx{target}',
-        '-module-cache-path', app.parent / 'swift-cache', '-o', helper, source / 'sccap.swift')
+    for name in ('sccap', 'parakeet'):
+        helper = contents / 'Helpers' / name
+        run('xcrun', 'swiftc', '-O', '-parse-as-library', '-target', f'arm64-apple-macosx{target}',
+            '-module-cache-path', app.parent / 'swift-cache', '-o', helper, source / (name + '.swift'))
+        binaries.append(helper)
     run('xcrun', 'swift', '-module-cache-path', app.parent / 'swift-cache',
         SCRIPTS / 'Icon.swift', contents / 'Resources' / 'AppIcon.icns')
     run('xcrun', 'clang', '-O2', '-arch', 'arm64', f'-mmacosx-version-min={target}',
@@ -128,7 +135,6 @@ def build(app, source, identity):
     sign = ['codesign', '--force', '--sign', identity]
     if identity != '-':
         sign += ['--options', 'runtime', '--timestamp']
-    binaries.append(helper)
     for i in range(0, len(binaries), 50):
         run(*sign, *binaries[i:i+50], stderr=subprocess.PIPE)
     run(*sign, app)

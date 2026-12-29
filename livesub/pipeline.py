@@ -1,7 +1,7 @@
 """采集与推理管线：launchd 采集助手 → 环形音频缓冲 → 句子机 → 双层翻译。
 
 线程模型：read_loop / 句子机 / 精修翻译 三线程；
-所有模型调用（ASR/2B/9B）一律经全局 GPU 锁串行——并发交错会挂死 MLX generate。
+MLX 模型共享 GPU 锁。流式 Core ML 识别独立运行，不占 MLX 的 GPU 锁。
 """
 
 import gc
@@ -18,14 +18,11 @@ import numpy as np
 
 from .config import (AGENT_LABEL, AGENT_SCRIPT, AUDIO_FIFO, APP_SUPPORT, SCCAP, SR,
                      Tuning, load_config, resolve_mt, save_config)
-from .models import DEFAULT_ASR, LITE_MT, resolve_model, uses_refinement
-from .engines import ASR, ApiTranslator, HyTranslator, Translator
+from .parakeet import Parakeet, StreamingText
+from .models import (COREML_ASRS, UNIFIED_ASR, DEFAULT_ASR, DEFAULT_MT, LITE_MT,
+                     canonical_mt, resolve_model, uses_refinement)
+from .engines import ASR, HyTranslator, Translator
 from .sentence import SentenceMachine, is_mostly_cjk
-
-
-def _nullctx():
-    import contextlib
-    return contextlib.nullcontext()
 
 
 class PauseSampler:
@@ -66,7 +63,7 @@ class Pipeline:
         self.running = False
         self.loading = False
         self._workers_started = False
-        # GPU 全局锁：模型调用一律串行（并发交错 = MLX generate 挂死）
+        # GPU 全局锁：仅 MLX 模型调用串行（并发交错 = MLX generate 挂死）
         self._gpu_lock = threading.Lock()
         self._stream_waiting = 0     # 流式工作（识别/跟译）等待计数：精修见之让路
         self._session = threading.RLock()
@@ -77,10 +74,13 @@ class Pipeline:
         self.on_failure = None
         self.on_translation_error = None
         self._warned = False
+        self._sampled_pause = self._previous_pause = False
+        self._preview_at = 0.0
         self._capture_lock = threading.Lock()
         self._asr_cost = 0.0         # 最近一拍识别总耗时（诊断日志用）
         self._asr_wait = 0.0         # 最近一拍识别等锁耗时
         self._pause_cut = self._previous_cut = 0
+        self._trimmed_loud = 0.0
         self._asr_t0 = 0.0           # 最近一次识别调用的音频截止时刻（此后的音频假设没听过）
         self._since_asr = 0          # 识别截止后新进缓冲的采样数（收段重新开窗时必须留下的部分）
         self._pend_gen = 0           # 待发文本代号：待发槽每作废一次+1（跟译结果凭它认主）
@@ -93,6 +93,7 @@ class Pipeline:
         self._pend_live_prev = ''
         self._mt_committed = ''
         self._recent = {}
+        self._english = StreamingText()
         self._sseq = 0
         self._gen = 0                 # 读取线程世代号：快速重启时旧线程自杀
         self.machine = SentenceMachine()   # 实例级：跨会话可复位
@@ -104,14 +105,19 @@ class Pipeline:
         # 引擎配置：CLI 参数 > 配置文件 > 默认
         cfg = load_config()
         self.T = Tuning.from_config(cfg)
-        self.args.mt = getattr(self.args, 'mt', None) or cfg.get('mt', '2B')
+        self.args.mt = canonical_mt(getattr(args, 'mt', None) or cfg.get('mt') or DEFAULT_MT)
         self.args.asr = getattr(args, 'asr', None) or cfg.get('asr') or DEFAULT_ASR
         self.args.to = getattr(args, 'to', None) or cfg.get('to') or 'Chinese'
-        self.args.mt_engine = getattr(self.args, 'mt_engine', None) or cfg.get('mt_engine', 'local')
-        self.args.api_base = getattr(self.args, 'api_base', None) or cfg.get('api_base', 'http://127.0.0.1:28888/v1')
-        self.args.api_key = getattr(self.args, 'api_key', None) or cfg.get('api_key', '')
-        self.args.api_model = getattr(self.args, 'api_model', None) or cfg.get('api_model', '')
         self._pauses = PauseSampler(self.T.pause_min_sec, clip=self.T.silence_max_sec)   # 说话人真实停顿样本
+
+    def _can_finish(self, hyp):
+        # Require silence in the *sampled* signal. Wall-clock time spent waiting
+        # for a translation cannot turn a mid-word snapshot into a sentence end.
+        if not hyp.rstrip().endswith(('.', '.”', '."', ".'")):
+            return True
+        return self._sampled_pause or (
+            self._previous_cut and self._previous_pause and hyp == self.machine.prev_hyp) or (
+            self._last_loud > 0 and self._asr_t0 - self._last_loud >= self.T.period_pause_sec)
 
     def _sil_flush_sec(self):
         """静音断句阈值自动推导：说话人真实句尾停顿中位数×0.8（安全网应略早于
@@ -124,16 +130,12 @@ class Pipeline:
 
     # ─── 引擎构建 ───
     def _build_mt(self):
-        if self.args.mt_engine == 'api':
-            model = self.args.api_model or self._detect_api_model()
-            return ApiTranslator(self.args.api_base, self.args.api_key, model,
-                                 target=self.args.to)
         translator = HyTranslator if self.args.mt == LITE_MT else Translator
         return translator(resolve_mt(self.args.mt), target=self.args.to)
 
     def _build_fast_mt(self):
         """流式跟译层（双层翻译）：主层9B太慢 → 跟译用2B，句末定格用主层精修"""
-        if self.args.mt_engine != 'local' or not uses_refinement(self.args.mt):
+        if not uses_refinement(self.args.mt):
             return self.mt
         p = resolve_model('2B')
         if not p:
@@ -143,22 +145,6 @@ class Pipeline:
         except Exception as e:
             print(f'[mt] 快层(2B)加载失败，退回主层: {e}', flush=True)
             return self.mt
-
-    def _detect_api_model(self):
-        try:
-            import requests
-            headers = {'Authorization': f'Bearer {self.args.api_key}'} if self.args.api_key else {}
-            r = requests.get(f'{self.args.api_base.rstrip("/")}/models', headers=headers, timeout=5)
-            r.raise_for_status()
-            data = r.json().get('data', [])
-            skip = ('tts', 'asr', 'embed', 'rerank', 'vl', 'whisper', 'clip')
-            cands = [m['id'] for m in data
-                     if not any(s in m['id'].lower() for s in skip)]
-            if cands:
-                return cands[0]
-        except Exception:
-            pass
-        return 'default'
 
     # ─── 状态与生命周期 ───
     def state(self, text):
@@ -184,7 +170,20 @@ class Pipeline:
             if self.asr is None:
                 self.state('模型加载中…')
                 threading.Thread(target=tick, daemon=True).start()
-                self.asr = ASR(resolve_model(self.args.asr) or self.args.asr)
+                if self.args.asr in COREML_ASRS:
+                    path = resolve_model(self.args.asr)
+                    if not path:
+                        raise RuntimeError('缺少英语流式语音模型，请先下载')
+                    self.asr = Parakeet(path, unified=self.args.asr == UNIFIED_ASR)
+                else:
+                    self.asr = ASR(resolve_model(self.args.asr) or self.args.asr)
+            elif self.args.asr in COREML_ASRS:
+                try:
+                    self.asr.reset()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.asr.close()
+                    self.asr = None
+                    raise RuntimeError('英语识别助手已断开，请重新开始字幕。') from exc
             if self.mt is None:
                 self.state('翻译模型加载中…')
                 self.mt = self._build_mt()
@@ -238,12 +237,16 @@ class Pipeline:
     def _clear_session(self):
         """每次开始字幕时复位会话状态（P0：_sseq 不复位 × slots 清 disp = 永久空白）"""
         self._recent = {}
+        self._english = StreamingText()
         self._sseq = 0
         self._pend_show = ''
         self._pend_ok_prev = ''
         self._pend_ok_show = ''
         self._mt_committed = ''
+        self._sampled_pause = self._previous_pause = False
+        self._preview_at = 0.0
         self._last_loud = 0.0
+        self._trimmed_loud = 0.0
         self._fast_done = {}
         self._asr_t0 = 0.0
         self._pause_cut = self._previous_cut = 0
@@ -333,11 +336,15 @@ class Pipeline:
         旧版一律只留 reset_tail：强制断句砍在说话中时，识别滞后里的词只存在于音频中，
         这一刀就丢了（实测 160 词丢 11 词，10 词由此造成）"""
         with self._live_lock:
-            keep = self._since_asr if self._unheard_speech() else int(SR*self.T.reset_tail_sec)
+            unheard = self._unheard_speech()
+            if not unheard:
+                self._trimmed_loud = self._last_loud
+            keep = self._since_asr if unheard else int(SR*self.T.reset_tail_sec)
             self._utt = self._utt[-keep:] if keep > 0 else self._utt[:0]
             self._since_asr = len(self._utt)   # 留下的都算"没进过假设"
             self._asr_t0 = 0.0
             self._pause_cut = self._previous_cut = 0
+            self._sampled_pause = self._previous_pause = False
 
     def _drop_pending_slot(self):
         """待发槽作废：屏上那份流式残句已不代表任何将发出的内容（被 ASR 整体撤回 /
@@ -398,6 +405,13 @@ class Pipeline:
                         self._capture_frame = len(pcm)
                         if loud:
                             self._last_loud = time.time()
+                        elif not self._last_loud:
+                            # Waiting for the first word must not use up a
+                            # speaker's entire window before they even start.
+                            tail = max(1, int(SR * self.T.reset_tail_sec))
+                            self._utt = np.concatenate((self._utt, pcm))[-tail:]
+                            self._since_asr = len(self._utt)
+                            continue
                         self._utt = np.concatenate((self._utt, pcm))[-int(SR*self.T.utt_cap_sec):]
                         self._since_asr += len(pcm)
             except Exception as e:
@@ -446,6 +460,9 @@ class Pipeline:
 
     def _recognize(self, gen):
         with self._live_lock:
+            # Don't decode the retained word tail again in a newly empty window.
+            if self._trimmed_loud and self._last_loud <= self._trimmed_loud:
+                return ''
             if len(self._utt) <= int(SR * self.T.min_utt_sec):
                 return ''
             if (time.time() - self._last_loud >= self.T.loud_gate_sec
@@ -464,6 +481,13 @@ class Pipeline:
                         limit = int(SR * self.T.asr_window_sec)
                         pcm = self._utt[-limit:].astype(np.float32) / 32768.0
                         self._asr_t0, self._since_asr = time.time(), 0
+                        # Check short frames, not the mean over the entire gap:
+                        # a quiet word inside a long pause must not disappear.
+                        frame = SR // 100
+                        n = max(1, round(self.T.period_pause_sec * 100)) * frame
+                        self._previous_pause = self._sampled_pause
+                        self._sampled_pause = len(pcm) >= n and bool(np.all(
+                            np.mean(pcm[-n:].reshape(-1, frame) ** 2, axis=1) <= self.T.rms_loud**2))
                         # 记住本拍末尾的实际停顿。只有下一拍也确认这里是句末才能裁窗。
                         self._previous_cut, self._pause_cut = self._pause_cut, 0
                         if len(self._utt) <= limit:
@@ -476,13 +500,60 @@ class Pipeline:
             self._asr_cost = time.monotonic() - t0
             self._stream_waiting -= 1
 
+    def _stream_tick(self, gen, engine):
+        # Consume each new sample once. The helper owns the overlap and recurrent
+        # state, so never resubmit a retained Qwen tail or wait for MLX here.
+        with self._session:
+            if not self.running or gen != self._gen or engine is not self.asr:
+                return
+            with self._live_lock:
+                n = self._since_asr
+                if not self._last_loud or not n:
+                    return
+                quiet = time.time() - self._last_loud
+                reset = n > len(self._utt)
+                data = self._utt[-n:]
+                self._since_asr = 0
+                self._utt = self._utt[:0]
+        if reset:
+            engine.reset()
+        start = time.monotonic()
+        pieces = engine.feed(data) if quiet <= max(2., self.T.loud_gate_sec) + len(data)/SR else []
+        with self._session:
+            if not self.running or gen != self._gen or engine is not self.asr:
+                return
+            self._asr_cost = time.monotonic() - start
+            self._asr_wait = 0.
+            sentences, preview = self._english.push(pieces, time.monotonic(), quiet)
+            for sentence in sentences:
+                # Right-hand evidence may move a few words into the next
+                # sentence. Retire the preview that included those words.
+                if self._pend_show and not sentence.startswith(self._pend_show):
+                    self.ui_q.put(('pclear', '', '', self._sseq + 1))
+                self._emit(sentence)
+                self._pend_show = ''
+                self._pend_gen += 1
+            if preview:
+                # A previously stable trailing word can gain another subword.
+                # Keep the old line until the replacement is ready.
+                if self._pend_show.startswith(preview + ' '):
+                    return
+                if preview != self._pend_show:
+                    self.ui_q.put(('pen', preview, self._pend_gen, self._sseq + 1))
+                    self._pend_show = preview
+                self._follow(preview)
+
     def _partial_worker(self):
         while True:
-            time.sleep(self.T.tick_sec)
+            time.sleep(min(.04, self.T.tick_sec) if isinstance(self.asr, Parakeet) else self.T.tick_sec)
             if not self.running or self.asr is None:
                 continue
             gen = self._gen
             try:
+                engine = self.asr
+                if isinstance(engine, Parakeet):
+                    self._stream_tick(gen, engine)
+                    continue
                 hyp = self._recognize(gen)
                 with self._session:
                     if gen != self._gen or not self.running:
@@ -490,6 +561,17 @@ class Pipeline:
                     self._pauses.observe(self._last_loud)
                     self._apply_hypothesis(hyp)
             except Exception as exc:
+                if isinstance(engine, Parakeet):
+                    with self._session:
+                        if gen == self._gen and self.running and self.asr is engine:
+                            self.stop()
+                            self.asr = None
+                            engine.close()
+                            self.last_error = '英语识别助手中断，请重新开始或切换到标准识别。'
+                            self.state(self.last_error)
+                            if self.on_failure:
+                                self.on_failure()
+                    continue
                 print(f'[asr] 识别异常: {type(exc).__name__}: {exc}', flush=True)
 
     def _follow(self, text):
@@ -497,15 +579,52 @@ class Pipeline:
         if self.mt is None:
             return
         req = (self._gen, self._sseq + 1, self._pend_gen, self.args.to, text)
+        previous = self._mt_committed
+        now = time.monotonic()
+        if previous and previous[:4] == req[:4]:
+            old = previous[-1]
+            # Cosmetic churn only affects previews. The final translation always
+            # uses the exact source, including sentence-ending punctuation.
+            if old.rstrip(' .,，。') == text.rstrip(' .,，。'):
+                self._latest = None
+                return
+            wait = self.T.preview_wait_sec
+            if isinstance(self.asr, Parakeet):
+                wait = min(.38, wait)
+            if (len(old.split()) >= 5 and text.startswith(old.rstrip(' .,') + ' ')
+                    and len(text.split()) <= len(old.split()) + 2
+                    and now - self._preview_at < wait):
+                self._latest = None
+                return
         if self._inflight is not None:
-            self._latest = req if req != self._inflight[0] else None
+            self._latest = req
             return
-        if self._mt_committed == req:
-            return
+        self._preview_at = now
         done = threading.Event()
         self._inflight = (req, done)
         self._mt_committed = req
         threading.Thread(target=self._run_follow, args=(req, done), daemon=True).start()
+
+    def _preview_writer(self, req):
+        """Only extend the last visible Chinese prefix. Rewrites wait for completion."""
+        gen, seq, token, target, _ = req
+        shown = self._fast_done.get(seq, ('', ''))[1].rstrip('。.')
+        last = 0.
+
+        def write(prefix):
+            nonlocal shown, last
+            now = time.monotonic()
+            if (len(prefix) < len(shown) + (3 if shown else 5)
+                    or not prefix.startswith(shown) or now - last < .14
+                    or not is_mostly_cjk(prefix) or prefix[-1].isascii()):
+                return
+            with self._session:
+                if (self._gen == gen and self.args.to == target and self._pend_gen == token
+                        and self._sseq + 1 == seq and self._mt_committed == req):
+                    self.ui_q.put(('pzh', token, prefix, seq))
+                    last, shown = now, prefix
+
+        return write
 
     def _run_follow(self, req, done):
         gen, seq, token, target, text = req
@@ -514,22 +633,34 @@ class Pipeline:
             if target == 'Chinese' and is_mostly_cjk(text):
                 zh = text
             else:
-                api = self.args.mt_engine == 'api'
                 self._stream_waiting += 1
                 try:
-                    with (_nullctx() if api else self._gpu_lock):
+                    with self._gpu_lock:
                         if self._gen != gen or self.args.to != target:
+                            return
+                        # ASR may have advanced while this preview waited behind
+                        # the GPU lock. Only an exact final can reuse old work.
+                        if (token != self._pend_gen or seq <= self._sseq) and (
+                                self._recent.get(seq) != text or self.mt_fast is not self.mt):
+                            return
+                        if self._latest and self._latest[:4] == req[:4]:
                             return
                         mt = self.mt_fast or self.mt
                         mt.target = target
-                        zh = mt(text)
+                        if (target == 'Chinese' and isinstance(self.asr, Parakeet)
+                                and isinstance(mt, Translator)):
+                            zh = mt(text, on_prefix=self._preview_writer(req))
+                        else:
+                            zh = mt(text)
                 finally:
                     self._stream_waiting -= 1
         except Exception as exc:
             print(f'[partial-mt] {type(exc).__name__}', flush=True)
         finally:
             with self._session:
+                current = seq == self._sseq + 1 and token == self._pend_gen
                 if (gen == self._gen and self.args.to == target and zh
+                        and (current or self._recent.get(seq) == text)
                         and any(c.isalnum() for c in zh)):
                     self._fast_done[seq] = (text, zh)
                     for k in [k for k in self._fast_done if k < seq - 2]:
@@ -538,35 +669,37 @@ class Pipeline:
                 done.set()
                 if self._inflight == (req, done):
                     self._inflight = None
+                    if not zh:
+                        self._mt_committed = ''
                     latest, self._latest = self._latest, None
                     if latest and latest[:4] == (self._gen, self._sseq + 1,
                                                  self._pend_gen, self.args.to):
                         self._follow(latest[-1])
 
+    def _emit(self, sent):
+        while self.sent_q.qsize() > self.T.sent_backlog:   # 积压超限（有降档在，极少到达）
+            try:
+                d_text, d_seq, *_ = self.sent_q.get_nowait()
+                print(f'[mt-drop] 积压丢弃: seq={d_seq}', flush=True)
+                # 军令兜底：被丢弃的句子不会再有精修，原文顶上充当最终译文，绝不留空
+                self.ui_q.put(('fzh', '', '⚠ ' + d_text, d_seq))
+            except Exception:
+                break
+        self._sseq += 1
+        self._mt_committed = ''
+        self._latest = None
+        self._recent[self._sseq] = sent
+        self._recent.pop(self._sseq - 2, None)
+        self.ui_q.put(('fen', sent, '', self._sseq))
+        self.sent_q.put((sent, self._sseq, self._gen, self.args.to))
+        if not getattr(self.args, 'menubar', False):
+            print(f'[{time.strftime("%H:%M:%S")}][sent] {sent[:50]}', flush=True)
+
     def _apply_hypothesis(self, hyp):
         machine = self.machine
 
-        def emit(sent):
-            while self.sent_q.qsize() > self.T.sent_backlog:   # 积压超限（有降档在，极少到达）
-                try:
-                    d_text, d_seq, *_ = self.sent_q.get_nowait()
-                    print(f'[mt-drop] 积压丢弃: seq={d_seq}', flush=True)
-                    # 军令兜底：被丢弃的句子不会再有精修，原文顶上充当最终译文，绝不留空
-                    self.ui_q.put(('fzh', '', '⚠ ' + d_text, d_seq))
-                except Exception:
-                    break
-            self._sseq += 1
-            self._mt_committed = ''
-            self._latest = None
-            self._recent[self._sseq] = sent
-            self._recent.pop(self._sseq - 2, None)
-            self.ui_q.put(('fen', sent, '', self._sseq))
-            self.sent_q.put((sent, self._sseq, self._gen, self.args.to))
-            if not getattr(self.args, 'menubar', False):
-                print(f'[{time.strftime("%H:%M:%S")}][sent] {sent[:50]}', flush=True)
-
         previous = machine.prev_hyp
-        sents, pending, pend_ok = machine.feed(hyp.strip())
+        sents, pending, pend_ok = machine.feed(hyp.strip(), allow_trailing=self._can_finish(hyp))
         if (sents and self._previous_cut and previous
                 and machine.committed_prefix() == previous):
             # 两次识别都确认了上一拍末尾的句界，并且那里确实静音。只裁掉确认过的
@@ -574,7 +707,13 @@ class Pipeline:
             with self._live_lock:
                 if self._previous_cut < len(self._utt) < int(SR * self.T.utt_cap_sec):
                     cut = max(0, self._previous_cut - int(SR * self.T.reset_tail_sec))
+                    retained = self._utt[self._previous_cut:]
                     self._utt = self._utt[cut:]
+                    # A verified quiet tail is context for future speech, not a
+                    # fresh utterance. Don't let ASR hallucinate a second line.
+                    if (not pending and self._sampled_pause and not self._unheard_speech()
+                            and not np.any(np.abs(retained.astype(np.int32)) > self.T.rms_loud * 32768)):
+                        self._trimmed_loud = self._last_loud
                     self._pause_cut = max(0, self._pause_cut - cut)
                     machine.reset()
                     machine.feed(pending)
@@ -586,10 +725,11 @@ class Pipeline:
         if pend_ok != getattr(self, '_pend_ok_prev', None):
             self._pend_ok_ts = time.time()
         self._pend_ok_prev = pend_ok
-        for s in sents:
-            emit(s)
         if sents:
-            self._pauses.arm(time.time(), self._last_loud)   # 发射时说话人若已停顿 → 量这次停顿
+            # 发布字幕后，采集线程可能已记录下一句话，先保留本次停顿的起点。
+            self._pauses.arm(time.time(), self._last_loud)
+        for s in sents:
+            self._emit(s)
         if pending:
             if pending != self._pend_show or pend_ok != getattr(self, '_pend_ok_show', ''):
                 self._pend_show = pending
@@ -603,7 +743,7 @@ class Pipeline:
             self._pend_show = ''
             self._drop_pending_slot()
         # 断句决策（内容优先）：
-        # ① 标点断句在 machine.feed 内部（句末标点双拍存活后=0延迟发射，纯内容）
+        # ① 稳定的内部标点可断句，英文窗尾句号还要有停顿证据
         # ② 落定收敛：残余零生长满 need_sec → 内容说完，立即收段（内容判定，非定时）
         # ③ 静音定时（自适应阈值）：假设振荡（ASR来回改写）时的安全网
         # ④ 12s强制：内存与窗口边界
@@ -641,7 +781,7 @@ class Pipeline:
                     continue
                 # 跟译已按照整段发往当前槽，不能再按逗号拆成两个槽，
                 # 否则第一半原文会挂上整句的译文，后一半还会重复出现。
-                emit(frag)
+                self._emit(frag)
             self._drop_pending_slot()   # 待发槽里的流式残句已随收割作废
             self._reopen_window()
             self._pend_show = ''
@@ -662,7 +802,7 @@ class Pipeline:
             self._pend_ok_prev = ''
             self._pend_live_prev = ''
 
-    # ─── 精修翻译（整句 → 9B/API）；军令：每句必须有可见中文 ───
+    # ─── 整句翻译，必要时由大模型精修 ───
     def _mt_worker(self):
         while True:
             item = self.sent_q.get()
@@ -679,31 +819,27 @@ class Pipeline:
             if gen != self._gen or target != self.args.to:
                 continue
             t0 = time.time()
-            api_mode = self.args.mt_engine == 'api'
             zh = None
             try:
                 if self.args.to == 'Chinese' and is_mostly_cjk(text):
                     zh = text
                 elif (self.mt_fast is self.mt
                       and (hit := self._fast_done.get(sseq)) and hit[0] == text):
-                    # 全程 2B（跟译层就是精修层）：跟译已翻过一字不差的同一段文本，再跑一次
-                    # 只是同模型重算同一句（实测约占翻译 GPU 时间三分之一，还占着锁拖慢
-                    # 识别）——直接复用
+                    # 同一模型已翻译过完全相同的句子，可直接复用。
                     zh = hit[1]
                 else:
-                    lk = _nullctx() if api_mode else self._gpu_lock
-                    # 流式优先：识别/跟译在等时精修让路（API 模式不占 GPU 锁，无需让路）
-                    if not api_mode:
-                        waited = 0.0
-                        while self._stream_waiting > 0 and waited < 1.0:
-                            time.sleep(0.05)
-                            waited += 0.05
+                    # 短暂让等待 GPU 的识别和跟译优先执行。
+                    waited = 0.0
+                    while self._stream_waiting > 0 and waited < 0.2:
+                        time.sleep(0.05)
+                        waited += 0.05
                     # 过载降档：积压>2 精修用快层清账
                     mt_use = self.mt
-                    if self.sent_q.qsize() > 2 and self.mt_fast is not None:
+                    if (self.sent_q.qsize() > 2 and self.mt_fast is not None
+                            and self.mt_fast is not self.mt):
                         mt_use = self.mt_fast
                         print(f'[mt-shed] 积压{self.sent_q.qsize()}，精修降档2B', flush=True)
-                    with lk:
+                    with self._gpu_lock:
                         if mt_use is None or gen != self._gen or target != self.args.to:
                             continue
                         mt_use.target = self.args.to
@@ -758,8 +894,22 @@ class Pipeline:
             for seq, text in list(self._recent.items()):
                 self.sent_q.put((text, seq, self._gen, language))
 
+    def switch_asr(self, spec):
+        """Stop the previous session before changing the recognition model."""
+        was = self.running
+        if was:
+            self.stop()
+        if isinstance(self.asr, Parakeet):
+            self.asr.close()
+        with self._gpu_lock:
+            self.asr = None
+            self.args.asr = spec
+        save_config(dict(load_config(), asr=spec))
+        return was
+
     # ─── 菜单切换翻译方式 ───
-    def switch_way(self, engine, mt):
+    def switch_way(self, mt):
+        mt = canonical_mt(mt)
         was = self.running
         if was:
             self.stop()
@@ -773,12 +923,6 @@ class Pipeline:
                 mx.clear_cache()
             except Exception:
                 pass
-        self.args.mt_engine = engine
         self.args.mt = mt
-        cfg = load_config()
-        # 菜单里临时填的接口和密钥只在当前进程使用，不悄悄持久化云翻译。
-        if engine == 'local':
-            cfg.update(mt_engine=engine, mt=mt)
-            save_config(cfg)
-        print(f'[engine] 翻译方式 → {engine}:{mt}', flush=True)
+        save_config(dict(load_config(), mt=mt))
         return was

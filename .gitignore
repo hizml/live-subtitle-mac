@@ -16,3 +16,4 @@ dist/
 *.safetensors
 *.log
 /sccap
+/parakeet

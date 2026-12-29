@@ -19,10 +19,9 @@ def test_ready_translation_not_hidden_behind_slow_previous():
     assert slots.lines()['pz'] == '昨天。'
 
 
-def test_slow_final_translations_do_not_pause_asr(monkeypatch):
+def test_final_translation_backlog_does_not_pause_asr(monkeypatch):
     p = make_pipe(monkeypatch)
     speak_setup(p, ['Today'])
-    p.args.mt_engine = 'api'
     for n in range(3):
         p.sent_q.put(('Yesterday', n))
     p.running = True

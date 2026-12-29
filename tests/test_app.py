@@ -1,4 +1,4 @@
-"""应用入口的单实例锁（纯逻辑，锁目录重定向到临时目录）"""
+"""应用入口和单实例锁（纯逻辑，锁目录重定向到临时目录）"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -29,3 +29,30 @@ def test_live_subtitle_instance_still_blocks_startup(monkeypatch, tmp_path):
     monkeypatch.setattr(app, '_is_subtitle_process', lambda pid: True)
     with pytest.raises(SystemExit):
         app._single_instance_guard()
+
+
+def test_local_model_menu_starts_with_the_defaults():
+    from livesub import models
+    assert app.ASR_CHOICES[0][1] == models.UNIFIED_ASR
+    assert [spec for _, spec in app.MT_CHOICES] == [models.LITE_MT, '2B', '9B']
+    assert '默认' in app.MT_CHOICES[0][0]
+
+
+def test_cli_describes_local_defaults(monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['subtitle.py', '--help'])
+    with pytest.raises(SystemExit) as result:
+        app.main()
+    assert result.value.code == 0
+    text = capsys.readouterr().out
+    assert 'Hy-MT3' in text and 'Parakeet Unified' in text and '仅英语' in text
+    assert 'Qwen3-ASR' in text and '--mt-engine' not in text and '--api-' not in text
+
+
+def test_obsolete_arguments_are_rejected_without_echoing_values(monkeypatch, capsys):
+    monkeypatch.setattr(app, 'run_headless', lambda _: pytest.fail('unexpected start'))
+    monkeypatch.setattr(sys, 'argv', ['subtitle.py', '--no-ui', '--api-key', 'dummy-sensitive-value'])
+    with pytest.raises(SystemExit) as result:
+        app.main()
+    assert result.value.code == 2
+    out, err = capsys.readouterr()
+    assert '--help' in err and 'dummy-sensitive-value' not in out + err

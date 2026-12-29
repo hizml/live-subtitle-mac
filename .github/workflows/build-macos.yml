@@ -1,6 +1,9 @@
 name: Build macOS app
 
 on:
+  push:
+    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -50,6 +53,10 @@ jobs:
             "$app/Contents/MacOS/LiveSubtitle" --smoke-test
           version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
           minos="$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag must match the version in pyproject.toml"
+            exit 1
+          fi
           file="LiveSubtitle-${version}-macOS-arm64.zip"
           mv dist/LiveSubtitle.zip "dist/$file"
           echo "zip=dist/$file" >> "$GITHUB_OUTPUT"

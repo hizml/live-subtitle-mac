@@ -1,20 +1,7 @@
 """首次使用与错误反馈。仅在 AppKit 主线程中调用。"""
 
-from urllib.parse import urlsplit
-
-from .models import LITE_MT, describe_models
-
-
-def api_url_ok(value):
-    try:
-        url = urlsplit(value)
-        _ = url.port
-        return bool(url.hostname and not url.username and not url.password
-                    and not url.query and not url.fragment and not any(c.isspace() for c in value)
-                    and (url.scheme == 'https' or
-                         (url.scheme == 'http' and url.hostname in ('localhost', '127.0.0.1', '::1'))))
-    except ValueError:
-        return False
+from .models import (ANE_ASR, COREML_ASRS, DEFAULT_ASR, DEFAULT_MT, LITE_ASR,
+                     LITE_MT, STANDARD_ASR, UNIFIED_ASR, describe_models)
 
 
 def _alert(title, detail, buttons):
@@ -34,10 +21,35 @@ def present(alert):
     return alert.runModal() - 1000
 
 
+def _guide_models(args, missing):
+    asr = getattr(args, 'asr', None) or DEFAULT_ASR
+    mt = getattr(args, 'mt', None) or DEFAULT_MT
+    name = {
+        STANDARD_ASR: 'Qwen3-ASR 1.7B', LITE_ASR: 'Qwen3-ASR 0.6B',
+        ANE_ASR: 'Parakeet 120M', UNIFIED_ASR: 'Parakeet Unified 0.6B',
+    }.get(asr, '自定义识别')
+    mode = {
+        '2B': 'Index 2B', '9B': '本地精修 9B + 2B', LITE_MT: 'Hy-MT3 1.8B'
+    }.get(mt, '本地翻译')
+    if missing:
+        info = '从 Hugging Face 下载' + describe_models(missing) + '。'
+    else:
+        info = '模型已就绪，识别和翻译均可离线使用。'
+    if asr in COREML_ASRS:
+        info += '仅识别英语。其他语言请点“稍后”，在菜单栏的“语音识别”里选 Qwen3-ASR。'
+    choices = []
+    if STANDARD_ASR in missing:
+        choices.append('语音识别')
+    if mt == '2B' and '2B' in missing:
+        choices.append('翻译方式')
+    if choices:
+        info += '想少下载？点“稍后”，在菜单栏的“' + '”或“'.join(choices) + '”里选轻量模型。'
+    return name + ' · ' + mode, info
+
+
 def make_guide(args, missing, languages):
     from AppKit import NSView, NSTextField, NSPopUpButton, NSMakeRect, NSFont
-    api = args.mt_engine == 'api'
-    detail = ('播放视频、播客或会议时，字幕会悬浮在其他窗口上方。'
+    detail = ('播放视频或播客时，识别和翻译都在本机完成，字幕悬浮在其他窗口上方。'
               '点屏幕顶部的字幕图标可以随时停止。')
     primary = '下载并开始' if missing else '开始字幕'
     alert = _alert('实时字幕', detail, [primary, '预览字幕', '稍后'])
@@ -45,7 +57,7 @@ def make_guide(args, missing, languages):
     icon = NSImage.imageWithSystemSymbolName_accessibilityDescription_('captions.bubble.fill', '实时字幕')
     if icon:
         alert.setIcon_(icon)
-    view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 358, 222))
+    view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 358, 250))
 
     def label(text, y, height=22, bold=False):
         lab = NSTextField.wrappingLabelWithString_(text)
@@ -53,26 +65,14 @@ def make_guide(args, missing, languages):
         lab.setFont_(NSFont.boldSystemFontOfSize_(13) if bold else NSFont.systemFontOfSize_(12))
         view.addSubview_(lab)
 
-    label('翻译成', 192, bold=True)
-    picker = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(78, 192, 280, 27), False)
+    label('翻译成', 220, bold=True)
+    picker = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(78, 220, 280, 27), False)
     picker.addItemsWithTitles_([name for name, _ in languages])
     picker.selectItemAtIndex_(next((i for i, v in enumerate(languages) if v[1] == args.to), 0))
     view.addSubview_(picker)
-    mode = '本地识别，API 翻译' if api else '在这台 Mac 上翻译'
-    if not api and getattr(args, 'mt', None) == LITE_MT:
-        mode = '本地轻量 · Hy-MT3 1.8B'
-    label('01   ' + mode, 155, bold=True)
-    if missing:
-        info = '从 Hugging Face 下载' + describe_models(missing) + '。已下载的模型可重复使用。'
-    elif api:
-        info = '语音识别模型已就绪。将向所选接口发送识别文本，服务商可能收费。'
-    else:
-        info = '模型已就绪，识别和翻译均可离线使用。'
-    if not api and '2B' in missing and getattr(args, 'mt', '2B') == '2B':
-        info += ' 想少下载？点“稍后”，在菜单的“翻译方式”中选“本地轻量”。'
-    if api and missing:
-        info += ' 接口会收到识别文本，可能收费。'
-    label(info, 96, 59)
+    mode, info = _guide_models(args, missing)
+    label('01   ' + mode, 183, bold=True)
+    label(info, 92, 90)
     label('02   允许系统音频录制', 72, bold=True)
     label('首次开始时按系统提示授权。只处理电脑播放的声音，不使用麦克风，不保存录屏。预览无需授权或下载。', 10, 60)
     alert.setAccessoryView_(view)
@@ -82,6 +82,8 @@ def make_guide(args, missing, languages):
 def confirm_download(missing):
     detail = ('将从 Hugging Face 获取' + describe_models(missing)
               + '。下载完成后自动开始字幕。')
+    if any(spec in COREML_ASRS for spec in missing):
+        detail += '该识别模型仅支持英语。其他语言请在“语音识别”里选 Qwen3-ASR。'
     return present(_alert('准备本地模型', detail, ['下载并开始', '取消'])) == 0
 
 
@@ -98,34 +100,3 @@ def open_permissions():
     from Foundation import NSURL
     NSWorkspace.sharedWorkspace().openURL_(
         NSURL.URLWithString_('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'))
-
-
-def request_api(args):
-    """凭据只在内存中保留到退出。更换地址时不复用旧密钥。"""
-    from AppKit import NSView, NSTextField, NSSecureTextField, NSMakeRect
-    alert = _alert('使用翻译接口', '语音在本机识别。开始后，实时文字会连续发往以下地址，'
-                   '可能产生费用。这里填写的设置仅本次有效。', ['使用接口', '取消'])
-    view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 366, 126))
-    fields = []
-    for i, (label, value, placeholder) in enumerate([
-            ('接口地址', args.api_base, 'https://…/v1'),
-            ('模型名称', args.api_model, '留空时尝试自动识别'),
-            ('API Key', '', '本地服务可留空')]):
-        y = 89 - i*40
-        lab = NSTextField.labelWithString_(label)
-        lab.setFrame_(NSMakeRect(0, y+2, 76, 22))
-        view.addSubview_(lab)
-        cls = NSSecureTextField if i == 2 else NSTextField
-        field = cls.alloc().initWithFrame_(NSMakeRect(79, y, 285, 25))
-        field.setStringValue_(value or '')
-        field.setPlaceholderString_(placeholder)
-        view.addSubview_(field)
-        fields.append(field)
-    alert.setAccessoryView_(view)
-    alert.window().setInitialFirstResponder_(fields[0])
-    while present(alert) == 0:
-        base, model, key = [f.stringValue().strip() for f in fields]
-        if api_url_ok(base):
-            return base.rstrip('/'), model, key
-        alert.setInformativeText_('请使用 HTTPS 地址。本机服务可用 http://127.0.0.1:端口/v1。')
-    return None

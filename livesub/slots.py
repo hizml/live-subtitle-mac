@@ -73,11 +73,31 @@ class DisplaySlots:
             return self.min_dwell_sec
         return max(self.min_dwell_sec, min(want, self.DWELL_CAP))
 
-    def advance(self, fuse_sec=None, now=None):
+    def _movie_hold(self, cur, next_ready, now):
+        """观影没有上一句栏。停留从第一次可见开始，不能从入队时间开始。"""
+        zh = cur.get('zh_final') or cur.get('zh_partial')
+        if cur.get('en_final') and next_ready and not cur.get('zh_final'):
+            # A visible partial may lack the last few words. Give the final
+            # the same bounded chance as a line without any translation.
+            since = cur.setdefault('movie_wait', now)
+            if now - since < min(self.min_dwell_sec, self.zh_late_sec):
+                return True
+        if zh:
+            first = cur.setdefault('movie_since', now)
+            # 同一槽的跟译更新不重启计时。定稿与屏上跟译有差异时只多留一次。
+            if (cur.get('zh_final') and not cur.get('movie_final')
+                    and cur.get('movie_text', '').strip().rstrip('。．.') != zh.strip().rstrip('。．.')):
+                first = cur['movie_since'] = now
+            cur['movie_final'] = bool(cur.get('zh_final'))
+            cur['movie_text'] = zh
+            return now - first < self.min_dwell_sec
+        return False
+
+    def advance(self, fuse_sec=None, now=None, *, movie=False):
         """推进显示：当前句定格且下一句有槽 → 前进（停留时长按阅读时间自适应，
         连发句子排队依次展示——否则同批两个fen会让中间那句从未露面=漏翻感）；
         当前句卡死超时 → 保险丝跳过（不受停留约束）"""
-        now = now or time.time()
+        now = time.time() if now is None else now
         fuse_sec = fuse_sec if fuse_sec is not None else self.fuse_sec
         d = self.disp
         stepped = False
@@ -87,6 +107,8 @@ class DisplaySlots:
         nxt = self.slots.get(d + 1, {})
         next_ready = nxt.get('zh_final') or nxt.get('zh_partial')
         zh_ready = cur.get('zh_final') or cur.get('zh_partial')
+        if movie and self._movie_hold(cur, next_ready, now):
+            return
         dwell = self.min_dwell_sec if next_ready else self._dwell(cur)
         if (cur.get('en_final') and (zh_ready or next_ready) and nxt
                 and now - self.last_roll >= dwell):
@@ -106,6 +128,9 @@ class DisplaySlots:
                 stepped = True
         if stepped:
             self.last_roll = now
+            if movie:
+                # 本拍将直接绘制新槽，从现在计时而非下一次定时器回调。
+                self._movie_hold(nxt, False, now)
         self.disp = d
         for k in [k for k in self.slots if k < d - 1]:
             del self.slots[k]

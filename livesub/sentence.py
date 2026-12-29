@@ -15,6 +15,8 @@
    自我修正；判停/收敛用落定残余（两拍一致部分）——文字停止生长=说完，与安静无关。
 """
 
+from .boundary import is_internal_period
+
 # 句末标点集合
 _SENT_END_CH = frozenset('.!?。！？；;')
 
@@ -100,11 +102,7 @@ class SentenceMachine:
         run = v['runs'][p] if p < len(v['tokens']) else v['trailing']
         if not any(c in _SENT_END_CH for c in run):
             return False
-        toks = v['tokens']
-        if (0 < p < len(toks)
-                and toks[p - 1][-1].isdigit() and toks[p][0].isdigit()):
-            return False
-        return True
+        return not is_internal_period(v, p)
 
     # ─── 切片 ───
     def _tail_live(self, v):
@@ -149,7 +147,7 @@ class SentenceMachine:
                     return
 
     # ─── 主入口 ───
-    def feed(self, hyp):
+    def feed(self, hyp, *, allow_trailing=True):
         if not hyp:
             # 空拍（静音门关闭/识别空转）：状态冻结，残余照旧供判停
             if self._view is None:
@@ -166,7 +164,10 @@ class SentenceMachine:
             # 一致区内找下一个句末边界；要求双拍存活（瞬态句号不许剁句），
             # 第一个未存活处停住（后面的边界等它稳了再连发）
             nb = None
-            for p in range(b + 1, k + 1):
+            # ASR 即便在半句话后也常连续补上句号。仍可立即预览，但只有听见
+            # 后文或确认停顿，才可把英文窗尾写入不可撤回的识别前缀。
+            limit = k if allow_trailing else min(k, len(cur['tokens']) - 1)
+            for p in range(b + 1, limit + 1):
                 if self._end_at(cur, p):
                     nb = p
                     break

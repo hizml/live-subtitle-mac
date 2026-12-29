@@ -12,27 +12,29 @@ harness 与 tests/test_pipeline.py 同款：Pipeline 真实线程 + 管线真实
 (kind, o, t, seq) → 复刻 overlay.Poller 的 Screen → DisplaySlots。
 """
 import threading
+import time
+
+import numpy as np
 
 from test_pipeline import (FOREVER, FakeMT, Screen as PipelineScreen,
                            make_pipe as base_pipe, running, speak_setup as speak, wait_until)
 from test_sentence import feed2
 from livesub.sentence import SentenceMachine
+from livesub.parakeet import Parakeet
 
 
 class SlowMT(FakeMT):
-    """慢 API：指定源文本的请求一直挂起直到放行（超过一次停止再开始的间隔）；其余请求照常。done 记已返回的请求"""
+    """模拟一直占用 GPU 的慢翻译，放行后才能开始下一次推理。"""
 
     def __init__(self, tag, *stuck):
         super().__init__(tag)
         self._gates = {t: threading.Event() for t in stuck}
-        self.done = []
 
     def __call__(self, text):
         zh = super().__call__(text)
         g = self._gates.get(text)
         if g is not None:
             g.wait(timeout=10)
-        self.done.append(text)
         return zh
 
     def release(self, *texts):
@@ -41,21 +43,31 @@ class SlowMT(FakeMT):
 
 
 def make_pipe(monkeypatch):
-    pipe = base_pipe(monkeypatch, loud_gate_sec=FOREVER, silence_flush_sec=FOREVER,
+    return base_pipe(monkeypatch, loud_gate_sec=FOREVER, silence_flush_sec=FOREVER,
                      converge_clause_sec=FOREVER, converge_tail_sec=FOREVER,
                      converge_force_sec=FOREVER)
-    pipe.args.mt_engine = 'api'
-    return pipe
 
 
-def restart(pipe, script):
+def stream(pipe, pieces):
+    # Core ML 识别可在旧翻译持有 GPU 锁时继续产生新会话的字幕。
+    engine = object.__new__(Parakeet)
+    engine.feed = lambda pcm: pieces
+    with pipe._session:
+        pipe._utt = np.zeros(2560, np.int16)
+        pipe._since_asr = len(pipe._utt)
+        pipe._last_loud = time.time()
+        pipe.asr = engine
+
+
+def restart(pipe, script=None):
     """停止 → 再开始。复刻菜单 toggle: → Pipeline.stop / _start_sync 尾部的会话边界
     （_reset_session_state → state('🎤 监听中…') → running），不含模型加载与采集助手"""
     pipe._remove_capture_agent = lambda: None
     pipe.stop()
     pipe._reset_session_state()
     pipe.state('🎤 监听中…')
-    speak(pipe, script)           # 新会话开口
+    if script:
+        speak(pipe, script)
     pipe.running = True
 
 
@@ -75,7 +87,7 @@ class Screen(PipelineScreen):
 # ─── A. 停止再开始：旧会话在飞的翻译结果串进新会话 ───
 
 def test_restart_old_refine_result_must_not_land_on_new_sentence(monkeypatch):
-    """上一会话的精修请求还卡在 API 里，队列里还排着一句；用户停止再开始。
+    """上一会话的精修仍在占用 GPU，队列里还排着一句；用户停止再开始。
     新会话第一句定格到槽 1（_sseq 归零后与旧请求同号）后旧结果才返回 →
     旧译文贴到新英文下面（旧版实测）。新会话自己的精修没到之前，屏上必须是
     新会话的跟译或空，绝不能是旧会话的译文"""
@@ -85,15 +97,17 @@ def test_restart_old_refine_result_must_not_land_on_new_sentence(monkeypatch):
     scr = Screen()
     try:
         with running(pipe):
-            speak(pipe, ['Old one.', 'Old one.', 'Old one. Old two.', 'Old one. Old two.'])
+            stream(pipe, ['▁Old', '▁one.', None, '▁Old', '▁two.', None])
             assert wait_until(lambda: scr.drain(pipe.ui_q)
                               and [e[1] for e in scr.of('fen')] == ['Old one.', 'Old two.'])
             assert wait_until(lambda: 'Old one.' in pipe.mt.calls)   # 精修在飞，'Old two.' 在排队
-            restart(pipe, ['New one.', 'New one.', 'New one. New two'])
+            restart(pipe)
+            stream(pipe, ['▁New', '▁one.', None, '▁New', '▁two', '▁'])
             assert wait_until(lambda: scr.drain(pipe.ui_q) and scr.of('fen', 'New one.')
                               and scr.of('pen', 'New two'))           # 新会话：句1 定格、句2 流式中
-            pipe.mt.release('Old one.')                                # 旧会话的 API 这时才返回
-            assert ticks(pipe, 3)
+            pipe.mt.release('Old one.')
+            assert wait_until(lambda: 'New one.' in pipe.mt.calls)
+            assert 'Old two.' not in pipe.mt.calls
             shown = scr.drain(pipe.ui_q)
             zh1 = scr.slots.slots[1].get('zh_final', '')
             zh2 = scr.slots.slots[2].get('zh_final', '')
@@ -108,26 +122,28 @@ def test_restart_old_refine_result_must_not_land_on_new_sentence(monkeypatch):
 
 
 def test_restart_old_streaming_result_must_not_land_on_new_partial(monkeypatch):
-    """停止时跟译线程在飞（_mt_busy 不复位、_pend_gen 不随会话复位）：新会话第一句的
-    流式残句与旧请求同槽号(1)同代号(0) → 旧跟译贴到新残句下面，且新跟译被 _mt_busy
-    挡住发不出去 → 旧中文一直挂着（旧版实测）"""
+    """切换会话后，上次未完成的跟译不能覆盖同一槽号的新字幕。"""
     pipe = make_pipe(monkeypatch)
     pipe.mt = FakeMT('精')
     pipe.mt_fast = SlowMT('快', 'Old partial words', 'Fresh words here')
     scr = Screen()
     try:
         with running(pipe):
-            speak(pipe, ['Old partial words'])                 # 一句说到一半，还没定格
+            stream(pipe, ['▁Old', '▁partial', '▁words', '▁'])
             assert wait_until(lambda: scr.drain(pipe.ui_q)
                               and 'Old partial words' in pipe.mt_fast.calls)
-            restart(pipe, ['Fresh words here'])
+            old_done = pipe._inflight[1]
+            restart(pipe)
+            stream(pipe, ['▁Fresh', '▁words', '▁here', '▁'])
             assert wait_until(lambda: scr.drain(pipe.ui_q) and scr.of('pen', 'Fresh words here'))
             pipe.mt_fast.release('Old partial words')           # 旧跟译这时才返回
-            assert wait_until(lambda: 'Old partial words' in pipe.mt_fast.done)
-            assert ticks(pipe, 3)
+            assert old_done.wait(timeout=5)
+            assert wait_until(lambda: 'Fresh words here' in pipe.mt_fast.calls)
             shown = scr.drain(pipe.ui_q)
             assert shown['ce'] == 'Fresh words here …'
             assert 'Old' not in shown['cz'], f'旧会话跟译贴到了新残句下: {shown["cz"]!r}'
+            pipe.mt_fast.release('Fresh words here')
+            assert wait_until(lambda: scr.drain(pipe.ui_q)['cz'] == '快[Fresh words here]')
     finally:
         pipe.mt_fast.release()
 

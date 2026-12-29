@@ -33,11 +33,24 @@ def find_sccap():
 SCCAP = find_sccap()
 
 
+def _local_settings(cfg):
+    if not isinstance(cfg, dict):
+        return {}
+    # Old builds persisted the default 2B alongside the engine selector.
+    # A 2B selection made after migration has no such marker.
+    clean = {k: v for k, v in cfg.items()
+             if k != 'mt_engine' and not k.startswith('api_')}
+    if cfg.get('mt_engine') == 'api' or (
+            cfg.get('mt_engine') == 'local' and cfg.get('mt') == '2B' and not cfg.get('asr')):
+        clean.pop('mt', None)
+    return clean
+
+
 def load_config():
     try:
         with open(CONFIG_PATH) as f:
             cfg = json.load(f)
-            return cfg if isinstance(cfg, dict) else {}
+            return _local_settings(cfg)
     except Exception:
         return {}
 
@@ -46,7 +59,7 @@ def save_config(cfg):
     try:
         os.makedirs(APP_SUPPORT, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode='w', dir=APP_SUPPORT, delete=False) as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            json.dump(_local_settings(cfg), f, ensure_ascii=False, indent=2)
         os.replace(f.name, CONFIG_PATH)
         return True
     except OSError as e:
@@ -76,6 +89,8 @@ class Tuning:
                              # 重构重发（'rapidly.'式重复词实测根因）；0.1s 只够护
                              # 词头、不够重构出整个词
     loud_gate_sec = 2.0      # 静音超过此时长暂停识别（省GPU）
+    period_pause_sec = 0.56  # 英文临时句号还需要右侧词或这段连续静音
+    preview_wait_sec = 0.92  # 长预览只增长一两个词时，短等更多上下文
     silence_flush_sec = 1.2  # 静音断句阈值。原则：标点优先（句号问号立即收），
                              # 静音兜底要宽松于换气(0.5-0.9s)而严于真句尾——1.2s，
                              # 否则句中换气被剁成残句（用户原则：不许生硬截断）

@@ -1,5 +1,5 @@
 """Replay synthesized speech at wall-clock speed through ASR, MT and DisplaySlots.
-No microphone, capture agent, log files or API. Requires cached ASR and translation models.
+Uses only synthetic audio and local inference. Requires cached ASR and translation models.
 """
 import argparse
 import json
@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["HF_HUB_OFFLINE"] = "1"
 from livesub import pipeline
 from livesub.slots import DisplaySlots
+from livesub.models import DEFAULT_MT, DEFAULT_ASR, COREML_ASRS, UNIFIED_ASR, STANDARD_ASR, resolve_model
 
 # Distinct keywords near the ends of short utterances. Include a longer continuous turn.
 SCRIPT = [
@@ -55,17 +56,22 @@ def fixture(folder):
     return np.concatenate(chunks + [np.zeros(SR * 5, np.int16)]), ends
 
 
-def run(folder, outfile, mt='2B'):
+def run(folder, outfile, mt=DEFAULT_MT, asr=DEFAULT_ASR):
     audio, ends = fixture(folder)
     pipeline.load_config = lambda: {}
     q = queue.Queue()
-    args = SimpleNamespace(asr="mlx-community/Qwen3-ASR-1.7B-8bit", mt=mt,
-                           mt_engine="local", to="Chinese", log=None)
+    args = SimpleNamespace(asr=asr, mt=mt, to="Chinese", log=None)
     p = pipeline.Pipeline(args, q)
-    p.asr = pipeline.ASR(pipeline.resolve_model(args.asr) or args.asr)
+    path = resolve_model(asr)
+    if not path:
+        raise RuntimeError(f'Missing cached recognition model: {asr}')
+    if asr in COREML_ASRS:
+        p.asr = pipeline.Parakeet(path, unified=asr == UNIFIED_ASR)
+    else:
+        p.asr = pipeline.ASR(path)
+        p.asr(audio[:SR].astype(np.float32) / 32768.)
     p.mt = p._build_mt()
     p.mt_fast = p._build_fast_mt()
-    p.asr(audio[:SR].astype(np.float32) / 32768.)
     p.mt('Good morning.')
     p._reset_session_state()
     seen, events, frames = {}, [], []
@@ -88,21 +94,23 @@ def run(folder, outfile, mt='2B'):
                     p._last_loud = time.time()
             n = end
         if t >= next_poll:
-            next_poll += 0.15
+            next_poll += 0.07
             while not q.empty():
                 kind, o, tr, seq = q.get_nowait()
                 events.append([round(t, 3), kind, o, tr, seq])
                 slots.feed(kind, seq, o, tr)
-            slots.advance()
+            slots.advance(movie=True)
             ln = slots.lines()
             if not frames or frames[-1][1] != ln:
                 frames.append([round(t, 3), ln])
             for i, (en, pattern) in enumerate(SCRIPT):
-                if i not in seen and re.search(pattern, ln["cz"] + " " + ln["pz"]):
+                if i not in seen and re.search(pattern, ln["cz"]):
                     seen[i] = round(t - ends[i], 3)
         time.sleep(.004)
     p.running = False
-    summary = dict(mt=mt, hits=len(seen), total=len(ends), seconds=round(ends[-1], 3),
+    if asr in COREML_ASRS:
+        p.asr.close()
+    summary = dict(asr=asr, mt=mt, hits=len(seen), total=len(ends), seconds=round(ends[-1], 3),
                    median=round(float(np.median(list(seen.values()))), 3) if seen else None,
                    p90=round(float(np.percentile(list(seen.values()), 90)), 3) if seen else None,
                    delays={en: seen.get(i) for i, (en, _) in enumerate(SCRIPT)})
@@ -114,6 +122,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('folder', type=Path)
     ap.add_argument('outfile', type=Path)
-    ap.add_argument('--mt', default='2B', choices=['2B', 'Hy-MT3'])
+    ap.add_argument('--mt', default=DEFAULT_MT, choices=['2B', 'Hy-MT3'])
+    ap.add_argument('--asr', default=DEFAULT_ASR, choices=[STANDARD_ASR, *COREML_ASRS])
     a = ap.parse_args()
-    run(a.folder, a.outfile, a.mt)
+    run(a.folder, a.outfile, a.mt, a.asr)

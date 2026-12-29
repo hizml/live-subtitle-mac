@@ -1,27 +1,65 @@
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from livesub import pipeline as P, setup_ui
+from livesub import models, pipeline as P, setup_ui
 from test_pipeline import make_pipe
 
 
-def test_fresh_install_prefers_small_local_model(monkeypatch):
-    from types import SimpleNamespace
+def test_fresh_install_uses_unified_and_hy_mt(monkeypatch):
     import queue
     monkeypatch.setattr(P, 'load_config', lambda: {})
     p = P.Pipeline(SimpleNamespace(), queue.Queue())
-    assert (p.args.mt_engine, p.args.mt, p.args.asr, p.args.to) == ('local', '2B', P.DEFAULT_ASR, 'Chinese')
+    assert (p.args.asr, p.args.mt, p.args.to) == (models.UNIFIED_ASR, models.LITE_MT, 'Chinese')
+    title, info = setup_ui._guide_models(SimpleNamespace(), [p.args.asr, p.args.mt])
+    assert 'Parakeet Unified' in title and 'Hy-MT3' in title
+    assert '1.7 GB' in info and '仅识别英语' in info
+    assert '“语音识别”' in info and 'Qwen3-ASR' in info
 
 
-def test_remote_api_address_validation():
-    for url in ['https://example.org/v1', 'http://localhost:1234/v1', 'http://127.0.0.1:1234/v1']:
-        assert setup_ui.api_url_ok(url)
-    for url in ['https:/', 'https://a:b@example.org', 'https://example.org?key=123',
-                'http://example.org', 'https://bad host', 'https://[', 'file:///tmp/test']:
-        assert not setup_ui.api_url_ok(url)
+def test_guide_describes_only_relevant_downloads():
+    args = SimpleNamespace(asr=models.STANDARD_ASR, mt='2B')
+    title, info = setup_ui._guide_models(args, [models.STANDARD_ASR, '2B'])
+    assert '1.7B' in title and '7.0 GB' in info
+    assert '“语音识别”' in info and '“翻译方式”' in info
+    args.asr = models.LITE_ASR
+    args.mt = models.LITE_MT
+    title, info = setup_ui._guide_models(args, [])
+    assert '0.6B' in title and 'Hy-MT3' in title
+    assert '离线' in info and '下载' not in info
+    title, info = setup_ui._guide_models(args, [models.LITE_ASR])
+    assert '713 MB' in info and '仅识别英语' not in info
+    assert '稍后' not in info
+
+
+@pytest.mark.parametrize('asr, model, size', [
+    (models.ANE_ASR, 'Parakeet 120M', '224 MB'),
+    (models.UNIFIED_ASR, 'Parakeet Unified 0.6B', '608 MB'),
+])
+def test_coreml_menu_and_setup_explain_english_only_capture(asr, model, size):
+    from livesub import app
+    args = SimpleNamespace(asr=asr)
+    label = dict((spec, title) for title, spec in models.ASR_CHOICES)[asr]
+    assert all(word in label for word in ('仅英语', model, size))
+    assert '仅识别英语' in app._language_menu_title(args.asr)
+    for spec in (models.STANDARD_ASR, models.LITE_ASR):
+        assert '自动识别' in app._language_menu_title(spec)
+    title, info = setup_ui._guide_models(args, [asr])
+    assert 'Parakeet' in title and size in info and '仅识别英语' in info
+    title, info = setup_ui._guide_models(args, [])
+    assert '离线' in info and '仅识别英语' in info and '下载' not in info
+    assert 'Qwen3-ASR' in info
+
+
+def test_asr_configuration_and_explicit_path_take_precedence(monkeypatch):
+    import queue
+    monkeypatch.setattr(P, 'load_config', lambda: {'asr': models.LITE_ASR})
+    assert P.Pipeline(SimpleNamespace(), queue.Queue()).args.asr == models.LITE_ASR
+    args = SimpleNamespace(asr='/custom/asr')
+    assert P.Pipeline(args, queue.Queue()).args.asr == '/custom/asr'
 
 
 @pytest.mark.parametrize('payload', [b'1234', b''])
@@ -58,11 +96,13 @@ def test_prefers_bundled_capture_helper(monkeypatch, tmp_path):
     assert config.find_sccap() == str(root / 'Helpers' / 'sccap')
 
 
-def test_menu_api_credentials_are_ephemeral(monkeypatch):
+def test_translation_switch_persists_selected_model_only(monkeypatch):
     p = make_pipe(monkeypatch)
-    monkeypatch.setattr(P, 'save_config', lambda _: pytest.fail('Unexpected config write'))
-    p.switch_way('api', '2B')
-    assert p.args.mt_engine == 'api'
+    saved = []
+    monkeypatch.setattr(P, 'save_config', saved.append)
+    p.switch_way(models.LITE_MT)
+    assert p.args.mt == models.LITE_MT
+    assert saved == [{'mt': models.LITE_MT}]
 
 
 def test_lite_uses_one_model_even_with_a_cached_index(monkeypatch):

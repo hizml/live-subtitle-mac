@@ -1,4 +1,4 @@
-"""推理引擎封装：ASR（mlx-audio）与 双层翻译（本地 Translator / OpenAI 兼容 ApiTranslator）"""
+"""本地语音识别（mlx-audio）与翻译（mlx-lm）。"""
 
 import os
 import re
@@ -77,64 +77,32 @@ class Translator:
             return self.tokenizer.apply_chat_template(
                 msgs, tokenize=False, add_generation_prompt=True)
 
-    def __call__(self, text):
-        from mlx_lm import generate
+    def __call__(self, text, *, on_prefix=None):
+        from mlx_lm import generate, stream_generate
         prompt = self._prompt(text)
         # CJK 按字符计（空白分词会把中文长句当 1-2 词 → max_tokens 截断译文）
         n_units = max(len(text.split()), len(text) // 2, 1)
-        resp = generate(self.model, self.tokenizer, prompt=prompt,
-                        max_tokens=min(768, 80 + int(n_units * 2.5)))
+        limit = min(768, 80 + int(n_units * 2.5))
+        if on_prefix is None:
+            resp = generate(self.model, self.tokenizer, prompt=prompt, max_tokens=limit)
+        else:
+            resp = ''
+            for part in stream_generate(self.model, self.tokenizer, prompt=prompt, max_tokens=limit):
+                resp += part.text
+                if part.text and not part.finish_reason and '<' not in resp:
+                    on_prefix(resp.strip())
         # max_tokens 截断可能砍在 </think> 前——未闭合也要清干净
         return re.sub(r'<think>.*?(?:</think>|$)', '', resp, flags=re.S).strip()
 
 
 class HyTranslator(Translator):
+    def __init__(self, path, target='Chinese'):
+        super().__init__(path, target)
+        # Hy-MT3 leaves lazy MLX tensors tied to the loader thread's stream.
+        # Materialize them here before the first request on a different thread.
+        self('Hello.')
+
     def _instruction(self):
         if self.target == 'Chinese':
             return '将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：'
         return f'Translate the following text into {self.target}. Output the translation only:'
-
-
-class ApiTranslator:
-    """OpenAI 兼容接口（OpenAI/DeepSeek/GLM/Qwen API/本地 mlx-serve 通用）"""
-
-    def __init__(self, base, key='', model='', target='Chinese'):
-        self.base = base.rstrip('/')
-        self.key = key
-        self.model = model
-        self.target = target
-        self._extra_ok = True   # 服务商是否接受非标准字段 chat_template_kwargs
-
-    def _post(self, payload):
-        import requests
-        return requests.post(
-            f'{self.base}/chat/completions',
-            headers={'Authorization': f'Bearer {self.key or "sk-none"}'},
-            json=payload, timeout=(5, 10))
-
-    def __call__(self, text):
-        payload = {
-            'model': self.model,
-            'messages': [
-                {'role': 'system',
-                 'content': f'You are a professional translation engine. Translate the user text '
-                            f'to {self.target}. Output ONLY the translation, no explanations.'},
-                {'role': 'user', 'content': text},
-            ],
-            'temperature': 0,
-            'max_tokens': min(2048, 120 + len(text) * 3),
-        }
-        if self._extra_ok:
-            payload['chat_template_kwargs'] = {'enable_thinking': False}
-        resp = self._post(payload)
-        if self._extra_ok and resp.status_code == 400 and 'chat_template_kwargs' in resp.text:
-            # 这个字段只有 vLLM / mlx-lm / sglang 这类自托管服务认，严格按 OpenAI 规范的
-            # 服务商会拒收——实测拒收时每句都 400、整段一个字都翻不出来。记住这家不认，
-            # 去掉重试一次（思考型模型由此多输出的推理由下面的 <think> 清洗兜底）
-            self._extra_ok = False
-            payload.pop('chat_template_kwargs')
-            resp = self._post(payload)
-        resp.raise_for_status()
-        msg = resp.json()['choices'][0]['message']
-        out = msg.get('content') or ''
-        return re.sub(r'<think>.*?(?:</think>|$)', '', out, flags=re.S).strip()
