@@ -299,6 +299,11 @@ def make_overlay(ui_q, args, slots):
             return
         if st.get('follow'):
             st.clear()   # 这一行换了职责（当前段滚上去成了上一段）：从头慢滚
+        # Keep the study-mode scrolling speed independent of caption polling.
+        now = time.monotonic()
+        if st.get('text') == text and now < st.get('next_scroll', 0):
+            return
+        st['next_scroll'] = now + .065
         if st.get('text') != text:
             old = st.get('text', '')
             if old and text.startswith(old):
@@ -406,6 +411,6 @@ def make_overlay(ui_q, args, slots):
 
     poller = Poller.alloc().init()
     timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-        0.07, poller, 'call:', None, True)
+        0.04, poller, 'call:', None, True)
     NSRunLoop.currentRunLoop().addTimer_forMode_(timer, 'kCFRunLoopCommonModes')
     return ov

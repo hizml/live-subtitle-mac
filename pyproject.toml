@@ -1,6 +1,6 @@
 [project]
 name = "live-subtitle"
-version = "0.11.0"
+version = "0.11.10"
 description = "实时字幕翻译：系统音频 → Qwen3-ASR 或 Parakeet → 本地翻译 → 置顶悬浮字幕窗"
 requires-python = ">=3.12"
 dependencies = [

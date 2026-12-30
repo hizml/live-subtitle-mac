@@ -29,6 +29,17 @@ def is_internal_period(v, p, *, partial=False):
             return True  # domain, dotted initial, or file extension
     if prev.lower() in _TITLES:
         return True
+    # Pause before the number in a date or reference. A following
+    # non-digit still closes a sentence, including a stand-alone "No."
+    month = prev.lower() in {'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep',
+                             'sept', 'oct', 'nov', 'dec'}
+    number = (prev == 'No' and
+              ((p == 1 and bool(nxt)) or (p > 1 and toks[p - 2].lower() not in
+               {'said', 'answer', 'say', 'says', 'answered'})))
+    if month or number:
+        return nxt[:1].isdigit() or (partial and not nxt)
+    if prev.lower() in {'jr', 'sr'} and (nxt[:1].islower() or (partial and not nxt)):
+        return True
     if not _is_letter(prev):
         return prev.lower() in ('etc', 'inc', 'ltd', 'corp') and nxt[:1].islower()
     before = toks[p - 2] if p >= 2 else ''
@@ -41,13 +52,21 @@ def is_internal_period(v, p, *, partial=False):
 
         if pair in ('us', 'uk', 'un') and matches({
                 'Army', 'Navy', 'Air', 'Department', 'State', 'Supreme',
-                'Congress', 'Senate', 'House', 'President', 'Security', 'Embassy'}):
+                'Congress', 'Senate', 'House', 'President', 'Security', 'Embassy',
+                'Government', 'Parliament', 'Prime'}):
             return True
         if pair in ('am', 'pm') and matches({
                 'Eastern', 'Central', 'Pacific', 'Mountain', 'UTC', 'GMT', 'EST',
                 'PST', 'CST', 'MST', 'EDT', 'PDT', 'CDT', 'MDT'}):
             return True
+        if (partial and nxt[:1].isupper() and before.isupper() and prev.isupper()
+                and pair not in {'am', 'pm', 'us', 'uk', 'un', 'eu', 'dc', 'ok'}
+                and p == 2):
+            return True  # Initials at the start of a name, e.g. J.K. Rowling.
         return nxt[:1].islower() or not nxt
     if not nxt:
         return p > 1  # Keep a partial initial like "The U." provisional.
+    if (partial and _is_letter(before) and before.isupper() and prev.isupper()
+            and p >= 3 and toks[p - 3][:1].isupper() and '.' in v['runs'][p - 1]):
+        return nxt[0].isupper()
     return nxt[0].isupper() and len(before) > 1 and before[:1].isupper()

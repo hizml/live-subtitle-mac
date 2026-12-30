@@ -59,6 +59,24 @@ private final class Stream {
         prediction = nil
     }
 
+    // Unified also returns sorted logits. If the model is almost tied
+    // between advancing the clock and starting a token, prefer the token.
+    // Never bias a second emission in the same frame. Older exports that
+    // omit the optional outputs still use the original greedy decision.
+    private func token(_ y: MLFeatureProvider, first: Bool) throws -> Int {
+        let best = try output(y, "token_id")[0].intValue
+        guard unified, first, best == blank,
+              let probability = y.featureValue(for: "token_prob")?.multiArrayValue,
+              probability.count > 0, probability[0].floatValue < 0.6,
+              let ids = y.featureValue(for: "top_k_ids")?.multiArrayValue,
+              let scores = y.featureValue(for: "top_k_logits")?.multiArrayValue,
+              ids.count >= 2, scores.count >= 2, ids[0].intValue == blank
+        else { return best }
+        let gap = scores[0].floatValue - scores[1].floatValue
+        let alternative = ids[1].intValue
+        return (0..<0.25).contains(gap) && (1..<blank).contains(alternative) ? alternative : best
+    }
+
     func decode() throws -> [Int] {
         if unified {
             // 320 ms initially, then 160 ms per update. Features are left-aligned
@@ -73,9 +91,10 @@ private final class Stream {
             encoded = try output(result, "encoder")
             let n = try output(result, "encoder_length")[0].intValue
             guard encoded.shape == [1,1024,75], n == validMelFrames / 8, n >= 4 else { throw Fault.shape }
-            // Each window repeats old context. Keep one frame as lookahead.
-            // Emit three frames on startup and only two new frames thereafter.
-            frames = (n == 4 ? 0 : n - 3)..<(n - 1)
+            // 70/2/2: keep both 80 ms lookahead frames. The first window
+            // and every subsequent hop commit exactly two central frames.
+            // Decoding a speculative third frame can lose whole phrases.
+            frames = (n - 4)..<(n - 2)
         } else {
             for name in ["pre_cache","cache_last_channel","cache_last_time","cache_last_channel_len"] {
                 cache[name] = try output(result, "new_" + name)
@@ -91,7 +110,7 @@ private final class Stream {
         var tokens = [Int]()
         for t in frames {
             for k in 0..<step.count { dst[k] = src[k * strides[1] + t * strides[2]] }
-            for _ in 0..<(unified ? 10 : 2) {
+            for attempt in 0..<(unified ? 10 : 2) {
                 // An RNN-T blank advances time without changing recurrent state.
                 if prediction == nil {
                     prediction = try predictor.prediction(from: MLDictionaryFeatureProvider(dictionary: state))
@@ -99,7 +118,7 @@ private final class Stream {
                 guard let pred = prediction else { throw Fault.shape }
                 let input = ["encoder_step": step, "decoder_step": try output(pred, "decoder")]
                 let y = try joint.prediction(from: MLDictionaryFeatureProvider(dictionary: input))
-                let id = try output(y,"token_id")[0].intValue
+                let id = try token(y, first: attempt == 0)
                 if id == blank { break }
                 if !unified && id == 1024 { return tokens + [id] }
                 tokens.append(id)

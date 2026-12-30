@@ -7,6 +7,7 @@ MLX 模型共享 GPU 锁。流式 Core ML 识别独立运行，不占 MLX 的 GP
 import gc
 import os
 import queue
+import re
 import select as _select
 import subprocess
 import shlex
@@ -18,7 +19,8 @@ import numpy as np
 
 from .config import (AGENT_LABEL, AGENT_SCRIPT, AUDIO_FIFO, APP_SUPPORT, SCCAP, SR,
                      Tuning, load_config, resolve_mt, save_config)
-from .parakeet import Parakeet, StreamingText
+from .terms import guessed_duration, translation_terms
+from .parakeet import Parakeet, StreamAudio, StreamingText, completes_time_phrase
 from .models import (COREML_ASRS, UNIFIED_ASR, DEFAULT_ASR, DEFAULT_MT, LITE_MT,
                      canonical_mt, resolve_model, uses_refinement)
 from .engines import ASR, HyTranslator, Translator
@@ -49,6 +51,21 @@ class PauseSampler:
             gap = last_loud - self._start
             self.samples = (self.samples + [min(gap, self.clip) if self.clip else gap])[-self.keep:]
             self._start = None
+
+
+_LINKS = frozenset('and or the a an of to for with from in on at by that which my our your their'.split())
+
+
+class _Superseded(Exception):
+    """Stop GPU decoding when ASR replaces, rather than extends, the source."""
+
+
+class _PreviewOnly(tuple):
+    """Draft stays immutable. A separate, unbiased decode may finish early."""
+
+    scheduled = False
+    confirmed = None
+    rejected = False
 
 
 class Pipeline:
@@ -92,7 +109,9 @@ class Pipeline:
         self._pend_ok_show = ''
         self._pend_live_prev = ''
         self._mt_committed = ''
+        self._preview_source = None
         self._recent = {}
+        self._prior_clause = {}
         self._english = StreamingText()
         self._sseq = 0
         self._gen = 0                 # 读取线程世代号：快速重启时旧线程自杀
@@ -101,6 +120,7 @@ class Pipeline:
         self._live_lock = threading.Lock()
         self._capture_frame = int(SR * 0.01)  # 16 kHz 回环初始 10 ms，首包后按实际长度更新
         self._last_loud = 0.0
+        self._stream_quiet = None
         self.logf = open(args.log, 'a', encoding='utf-8') if getattr(args, 'log', None) else None
         # 引擎配置：CLI 参数 > 配置文件 > 默认
         cfg = load_config()
@@ -237,15 +257,18 @@ class Pipeline:
     def _clear_session(self):
         """每次开始字幕时复位会话状态（P0：_sseq 不复位 × slots 清 disp = 永久空白）"""
         self._recent = {}
+        self._prior_clause = {}
         self._english = StreamingText()
         self._sseq = 0
         self._pend_show = ''
         self._pend_ok_prev = ''
         self._pend_ok_show = ''
         self._mt_committed = ''
+        self._preview_source = None
         self._sampled_pause = self._previous_pause = False
         self._preview_at = 0.0
         self._last_loud = 0.0
+        self._stream_quiet = None
         self._trimmed_loud = 0.0
         self._fast_done = {}
         self._asr_t0 = 0.0
@@ -351,10 +374,15 @@ class Pipeline:
         收段时当了碎渣丢掉）→ 清掉；并换代——在飞的跟译结果凭旧代号不再落槽"""
         self._pend_gen += 1
         self._mt_committed = ''
+        self._preview_source = None
         self._latest = None
+        self._fast_done.pop(self._sseq + 1, None)
+        self._prior_clause.pop(self._sseq + 1, None)
         self.ui_q.put(('pclear', '', '', self._sseq + 1))
 
     def _read_loop(self, gen, initial_fd=None):
+        stream = (StreamAudio(self.T.rms_loud, self.T.loud_gate_sec)
+                  if isinstance(self.asr, Parakeet) else None)
         eof_count = 0
         while self.running and gen == self._gen:   # 世代号：快速重启时旧线程自灭（防双读者瓜分音频）
             try:
@@ -365,6 +393,7 @@ class Pipeline:
                 time.sleep(2)
                 continue
             try:
+                spare = b''
                 last_data = time.time()
                 while self.running and gen == self._gen:
                     try:
@@ -383,12 +412,19 @@ class Pipeline:
                         break   # EOF
                     eof_count = 0
                     last_data = time.time()
-                    if len(raw) % 2:
-                        raw = raw[:-1]   # 内核撕裂写可致奇数字节：int16 会炸掉整线程
+                    # A pipe read can end halfway through an int16. Dropping
+                    # that byte would corrupt every subsequent sample.
+                    raw = spare + raw
+                    end = len(raw) & ~1
+                    raw, spare = raw[:end], raw[end:]
                     if not raw:
                         continue
                     pcm = np.frombuffer(raw, dtype=np.int16)
-                    loud = float(np.sqrt(np.mean((pcm.astype(np.float32)/32768.0)**2))) > self.T.rms_loud
+                    if stream is not None:
+                        pcm = stream.feed(pcm)
+                        loud = False
+                    else:
+                        loud = float(np.sqrt(np.mean((pcm.astype(np.float32)/32768.0)**2))) > self.T.rms_loud
                     # SCK静默假死自愈：数据在流但90s零声压（frames涨peak冻形态）——
                     # 旧的"60s无数据"看门狗对此失明。前置"曾有过声音"排除刚启动的
                     # 正常安静；真长静音（暂停视频）误触发由300s冷却兜底
@@ -403,7 +439,14 @@ class Pipeline:
                         if self._gen != gen or not self.running:
                             break
                         self._capture_frame = len(pcm)
-                        if loud:
+                        if stream is not None:
+                            if stream.quiet is None:
+                                continue
+                            self._stream_quiet = stream.quiet / SR
+                            self._last_loud = time.time() - self._stream_quiet
+                            if not len(pcm):
+                                continue
+                        elif loud:
                             self._last_loud = time.time()
                         elif not self._last_loud:
                             # Waiting for the first word must not use up a
@@ -508,9 +551,13 @@ class Pipeline:
                 return
             with self._live_lock:
                 n = self._since_asr
-                if not self._last_loud or not n:
+                # Continue ticking the pending sentence through a gated
+                # pause, without feeding empty audio into Core ML.
+                if not self._last_loud or (not n and not self._english.text):
                     return
-                quiet = time.time() - self._last_loud
+                quiet = self._stream_quiet
+                if quiet is None:  # direct PCM input (e.g. benchmark)
+                    quiet = time.time() - self._last_loud
                 reset = n > len(self._utt)
                 data = self._utt[-n:]
                 self._since_asr = 0
@@ -518,7 +565,7 @@ class Pipeline:
         if reset:
             engine.reset()
         start = time.monotonic()
-        pieces = engine.feed(data) if quiet <= max(2., self.T.loud_gate_sec) + len(data)/SR else []
+        pieces = engine.feed(data) if len(data) else []
         with self._session:
             if not self.running or gen != self._gen or engine is not self.asr:
                 return
@@ -527,8 +574,10 @@ class Pipeline:
             sentences, preview = self._english.push(pieces, time.monotonic(), quiet)
             for sentence in sentences:
                 # Right-hand evidence may move a few words into the next
-                # sentence. Retire the preview that included those words.
-                if self._pend_show and not sentence.startswith(self._pend_show):
+                # sentence. For a prefix split keep the current translation
+                # until its final arrives, never flash the previous sentence.
+                if (self._pend_show and not sentence.startswith(self._pend_show)
+                        and not self._pend_show.startswith((sentence + ' ', sentence.rstrip(' .,') + ' '))):
                     self.ui_q.put(('pclear', '', '', self._sseq + 1))
                 self._emit(sentence)
                 self._pend_show = ''
@@ -537,6 +586,11 @@ class Pipeline:
                 # A previously stable trailing word can gain another subword.
                 # Keep the old line until the replacement is ready.
                 if self._pend_show.startswith(preview + ' '):
+                    # A formerly complete word gained a suffix. Invalidate
+                    # its in-flight result without erasing the visible caption.
+                    self._preview_source = (self._gen, self._sseq + 1, self._pend_gen,
+                                            self.args.to, preview)
+                    self._latest = None
                     return
                 if preview != self._pend_show:
                     self.ui_q.put(('pen', preview, self._pend_gen, self._sseq + 1))
@@ -545,7 +599,7 @@ class Pipeline:
 
     def _partial_worker(self):
         while True:
-            time.sleep(min(.04, self.T.tick_sec) if isinstance(self.asr, Parakeet) else self.T.tick_sec)
+            time.sleep(min(.024, self.T.tick_sec) if isinstance(self.asr, Parakeet) else self.T.tick_sec)
             if not self.running or self.asr is None:
                 continue
             gen = self._gen
@@ -574,23 +628,163 @@ class Pipeline:
                     continue
                 print(f'[asr] 识别异常: {type(exc).__name__}: {exc}', flush=True)
 
+    def _same_source(self, preview, final):
+        if preview == final:
+            return True
+        # Hy-MT3 may rewrite a term just because ASR supplied a late period.
+        # Never extend this to a question, a decimal, or an abbreviation.
+        return (self.args.to == 'Chinese' and isinstance(self.mt, HyTranslator)
+                and final == preview + '.' and ' ' in preview
+                and re.search(r'[a-z]{2}$', preview) is not None
+                and StreamingText._end(final))
+
+    def _reuse_translation(self, hit, final):
+        if not hit or self.mt_fast is not self.mt:
+            return None
+        if isinstance(hit, _PreviewOnly):
+            if not hit.confirmed:
+                return None
+            hit = (hit[0], hit.confirmed)
+        source, zh = hit
+        if not self._same_source(source, final):
+            return None
+        if (self.args.to == 'Chinese' and isinstance(self.mt, HyTranslator)
+                and any(mark in zh for mark in ('…', '..', '⚠', '�'))):
+            return None
+        if source == final:
+            return zh
+        # Only completed translations, never a streamed prefix or ellipsis.
+        zh = zh.strip()
+        if (not is_mostly_cjk(zh) or '…' in zh or '..' in zh or '⚠' in zh
+                or not (zh[-1].isalnum() or zh.endswith('。'))):
+            return None
+        return zh if zh.endswith('。') else zh + '。'
+
+    def _still_current(self, req):
+        # While a GPU request is in flight ASR can replace a word in the
+        # same slot. Extensions remain useful, revisions must not land late.
+        source = self._preview_source
+        if not source or source[:4] != req[:4]:
+            return True
+        old, latest = req[-1], source[-1]
+        return (old == latest or latest.startswith(old + ' ')
+                or old.rstrip(' .,，。') == latest.rstrip(' .,，。'))
+
+    def _check_on_idle(self, req, now):
+        """Use a pause to start the exact serial pass that a final would need."""
+        gen, seq, token, target, text = req
+        hit = self._fast_done.get(seq)
+        if (not isinstance(hit, _PreviewOnly) or hit.scheduled
+                or self._inflight or self._stream_waiting or self._gpu_lock.locked()
+                or not self.sent_q.empty()
+                or target != 'Chinese' or not isinstance(self.mt, HyTranslator)
+                or self.mt_fast is not self.mt or not self._same_source(hit[0], text)
+                or (now - self._preview_at < .34 and not text.endswith('.'))):
+            return
+        # Mark the entry before scheduling so repeated audio ticks cannot
+        # enqueue duplicate work. A new generation discards the entry itself.
+        hit.scheduled = True
+        threading.Thread(target=self._confirm, args=(req, hit), daemon=True).start()
+
+    def _remember_context(self, seq):
+        # Expire context across a pause, not in the middle of a slow
+        # sentence. Called under _session before scheduling any GPU work.
+        prior, at = self._prior_clause.get(seq, ('', None))
+        if at is not None:
+            self._prior_clause[seq] = (prior if time.monotonic() - at < 12 else '', None)
+
+    def _translate(self, mt, text, seq, **options):
+        if isinstance(mt, HyTranslator) and self.args.to == 'Chinese':
+            prior, _ = self._prior_clause.get(seq, ('', None))
+            terms = translation_terms(text, prior)
+            if terms:
+                # Never reuse an ungrounded old prefix in a new domain.
+                options.pop('prefer', None)
+                options.pop('draft', None)
+                options['terms'] = terms
+        return mt(text, **options)
+
+    def _confirm(self, req, hit):
+        gen, seq, token, target, _ = req
+        original = hit[0]
+
+        def check(_prefix=None):
+            # Yield on the next token if the source grows, the next preview
+            # needs the GPU, or a different sentence has to be finalised.
+            with self._session:
+                if (self._gen != gen or self.args.to != target
+                        or self._fast_done.get(seq) is not hit):
+                    raise _Superseded
+                if seq <= self._sseq:
+                    if self._same_source(original, self._recent.get(seq)):
+                        return
+                elif (not self._stream_waiting and self.sent_q.empty()
+                      and self._pend_gen == token and self._preview_source
+                      and self._preview_source[:4] == req[:4]
+                      and self._same_source(original, self._preview_source[4])):
+                    return
+                raise _Superseded
+
+        try:
+            if not self._gpu_lock.acquire(blocking=False):
+                hit.scheduled = False
+                return
+            try:
+                check()
+                self.mt.target = target
+                # No candidate, no preference and no UI writes. Only the
+                # final worker may publish this translation after ASR commits.
+                value = self._translate(self.mt, original, seq, on_prefix=check)
+                check()
+                if self._reuse_translation((original, value), original) and is_mostly_cjk(value):
+                    hit.confirmed = value
+                else:
+                    # Do not repeat this same failed validation on a late
+                    # period. Re-translate the full punctuated source instead.
+                    hit.rejected = True
+            finally:
+                self._gpu_lock.release()
+        except _Superseded:
+            pass
+        except Exception as exc:
+            # Optional preflight failed. Leave the regular final path intact.
+            print(f'[mt-check] {type(exc).__name__}', flush=True)
+
     def _follow(self, text):
         """在途只保留一个任务，忙时合并到最新文本，不按历史节拍排队。"""
         if self.mt is None:
             return
+        self._remember_context(self._sseq + 1)
         req = (self._gen, self._sseq + 1, self._pend_gen, self.args.to, text)
+        self._preview_source = req
         previous = self._mt_committed
         now = time.monotonic()
         if previous and previous[:4] == req[:4]:
             old = previous[-1]
-            # Cosmetic churn only affects previews. The final translation always
-            # uses the exact source, including sentence-ending punctuation.
+            # Coalesce cosmetic preview changes. Finals have stricter checks.
             if old.rstrip(' .,，。') == text.rstrip(' .,，。'):
                 self._latest = None
+                self._check_on_idle(req, now)
                 return
             wait = self.T.preview_wait_sec
             if isinstance(self.asr, Parakeet):
-                wait = min(.38, wait)
+                wait = min(.37, wait)
+                # A dangling article or conjunction can rewrite the entire
+                # preceding clause. Defer only this incomplete addition. The
+                # streaming worker calls us on quiet ticks too.
+                stem = old.rstrip(' ,')
+                if text.startswith((stem + ' ', stem + ', ')) and len(stem.split()) >= 3:
+                    added = text[len(stem):].lstrip(', ').lower().split()
+                    if added and all(w in _LINKS for w in added):
+                        # Prepositions can finish a clause ("a friend I rely on").
+                        wait = .72 if added[-1] in {'and', 'or', 'the', 'a', 'an'} else .37
+                        if now - self._preview_at < wait:
+                            self._latest = None
+                            return
+                    elif added and added[-1] not in _LINKS and (
+                            old.split()[-1].lower() in _LINKS or completes_time_phrase(text)):
+                        # Don't wait twice once a count or ordinal gets its unit.
+                        wait = .18
             if (len(old.split()) >= 5 and text.startswith(old.rstrip(' .,') + ' ')
                     and len(text.split()) <= len(old.split()) + 2
                     and now - self._preview_at < wait):
@@ -605,6 +799,27 @@ class Pipeline:
         self._mt_committed = req
         threading.Thread(target=self._run_follow, args=(req, done), daemon=True).start()
 
+    @staticmethod
+    def _preferred_prefix(hit, text):
+        # A translation can change direction near its end. Only nudge the
+        # start of a growing English phrase; never constrain corrections.
+        if not hit or text.endswith(('.', '?', '!', ':', ';')):
+            return None
+        source, draft = hit
+        if (not text.startswith(source + ' ') or len(source.split()) < 4
+                or not source.isascii() or not is_mostly_cjk(draft)):
+            return None
+        # An unchanged introductory "but" is not a new reversal.
+        scope = text[4:] if len(source.split()) >= 6 and source.lower().startswith('but ') else text
+        if re.search(r"(?i)\d|n['’]t\b|\b(?:not|no|never|without|neither|nor|except|but|instead|only)\b", scope):
+            return None
+        if any(mark in draft for mark in ('…', '..', '⚠', '�')):
+            return None
+        core = draft.rstrip('。，、！？…,.!? ')
+        if len(core) < 7 or re.search(r'[0-9⚠]', core):
+            return None
+        return core[:-3]
+
     def _preview_writer(self, req):
         """Only extend the last visible Chinese prefix. Rewrites wait for completion."""
         gen, seq, token, target, _ = req
@@ -613,14 +828,24 @@ class Pipeline:
 
         def write(prefix):
             nonlocal shown, last
+            # Check even when the next token would be hidden by the UI throttle.
+            # Do not cancel the identical draft the final worker is waiting on.
+            active = self._inflight
+            if active and active[0] == req and not self._still_current(req):
+                raise _Superseded
             now = time.monotonic()
-            if (len(prefix) < len(shown) + (3 if shown else 5)
-                    or not prefix.startswith(shown) or now - last < .14
-                    or not is_mostly_cjk(prefix) or prefix[-1].isascii()):
+            # Count the actual extension. A comma and a single character
+            # should not occupy the next update by themselves.
+            extension = prefix[len(shown):].lstrip('，。；、：！？,.:; ')
+            if (len(extension) < (2 if shown else 4)
+                    or not prefix.startswith(shown) or now - last < .12
+                    or not is_mostly_cjk(prefix) or prefix[-1].isascii()
+                    or guessed_duration(req[-1], prefix)):
                 return
             with self._session:
                 if (self._gen == gen and self.args.to == target and self._pend_gen == token
-                        and self._sseq + 1 == seq and self._mt_committed == req):
+                        and self._sseq + 1 == seq and self._mt_committed == req
+                        and self._still_current(req)):
                     self.ui_q.put(('pzh', token, prefix, seq))
                     last, shown = now, prefix
 
@@ -629,6 +854,7 @@ class Pipeline:
     def _run_follow(self, req, done):
         gen, seq, token, target, text = req
         zh = ''
+        accelerated = False
         try:
             if target == 'Chinese' and is_mostly_cjk(text):
                 zh = text
@@ -639,9 +865,11 @@ class Pipeline:
                         if self._gen != gen or self.args.to != target:
                             return
                         # ASR may have advanced while this preview waited behind
-                        # the GPU lock. Only an exact final can reuse old work.
+                        # the GPU lock. Already committed work is only useful
+                        # if the final worker can reuse this very translation.
                         if (token != self._pend_gen or seq <= self._sseq) and (
-                                self._recent.get(seq) != text or self.mt_fast is not self.mt):
+                                not self._same_source(text, self._recent.get(seq))
+                                or self.mt_fast is not self.mt):
                             return
                         if self._latest and self._latest[:4] == req[:4]:
                             return
@@ -649,20 +877,44 @@ class Pipeline:
                         mt.target = target
                         if (target == 'Chinese' and isinstance(self.asr, Parakeet)
                                 and isinstance(mt, Translator)):
-                            zh = mt(text, on_prefix=self._preview_writer(req))
+                            options = {}
+                            if isinstance(mt, HyTranslator):
+                                hit = self._fast_done.get(seq)
+                                if (hit and not text.endswith(('.', '?', '!', ',', ';', ':'))
+                                        and text.startswith(hit[0] + ' ') and len(hit[1]) >= 8
+                                        and text.split()[-1].lower() not in _LINKS
+                                        and getattr(getattr(mt, 'model', None), 'model_type', '') == 'hunyuan_v1_dense'):
+                                    accelerated = True
+                                    options['draft'] = hit[1].rstrip('。，…,. ')
+                                preferred = self._preferred_prefix(hit, text)
+                                if preferred:
+                                    options['prefer'] = preferred
+                                    # A provisional prefix can bias even a
+                                    # short, non-batched continuation.
+                                    if isinstance(hit, _PreviewOnly):
+                                        accelerated = True
+                            zh = self._translate(mt, text, seq, on_prefix=self._preview_writer(req), **options)
                         else:
-                            zh = mt(text)
+                            zh = self._translate(mt, text, seq)
                 finally:
                     self._stream_waiting -= 1
+        except _Superseded:
+            pass
         except Exception as exc:
             print(f'[partial-mt] {type(exc).__name__}', flush=True)
         finally:
             with self._session:
-                current = seq == self._sseq + 1 and token == self._pend_gen
+                current = (seq == self._sseq + 1 and token == self._pend_gen
+                           and self._still_current(req))
+                recent = self._recent.get(seq)
                 if (gen == self._gen and self.args.to == target and zh
-                        and (current or self._recent.get(seq) == text)
+                        and not (target == 'Chinese' and guessed_duration(text, zh))
+                        and (current or recent == text or self._reuse_translation((text, zh), recent))
                         and any(c.isalnum() for c in zh)):
-                    self._fast_done[seq] = (text, zh)
+                    # A batch can round a near-tie differently. Save it
+                    # for the next preview, never as the authoritative final.
+                    entry = (text, zh)
+                    self._fast_done[seq] = _PreviewOnly(entry) if accelerated else entry
                     for k in [k for k in self._fast_done if k < seq - 2]:
                         del self._fast_done[k]
                     self.ui_q.put(('pzh', token, zh, seq))
@@ -687,7 +939,13 @@ class Pipeline:
                 break
         self._sseq += 1
         self._mt_committed = ''
+        self._preview_source = None
         self._latest = None
+        # Tie context to this source sequence, not whichever sentence
+        # happens to be newest when the GPU becomes available.
+        self._remember_context(self._sseq)
+        self._prior_clause[self._sseq + 1] = (sent, time.monotonic())
+        self._prior_clause.pop(self._sseq - 4, None)
         self._recent[self._sseq] = sent
         self._recent.pop(self._sseq - 2, None)
         self.ui_q.put(('fen', sent, '', self._sseq))
@@ -814,7 +1072,7 @@ class Pipeline:
             inflight = self._inflight
             if inflight and self.mt_fast is self.mt:
                 (g, seq, _, lang, src), done = inflight
-                if (g, seq, lang, src) == (gen, sseq, target, text):
+                if (g, seq, lang) == (gen, sseq, target) and self._same_source(src, text):
                     done.wait()
             if gen != self._gen or target != self.args.to:
                 continue
@@ -823,11 +1081,9 @@ class Pipeline:
             try:
                 if self.args.to == 'Chinese' and is_mostly_cjk(text):
                     zh = text
-                elif (self.mt_fast is self.mt
-                      and (hit := self._fast_done.get(sseq)) and hit[0] == text):
-                    # 同一模型已翻译过完全相同的句子，可直接复用。
-                    zh = hit[1]
                 else:
+                    zh = self._reuse_translation(self._fast_done.get(sseq), text)
+                if not zh:
                     # 短暂让等待 GPU 的识别和跟译优先执行。
                     waited = 0.0
                     while self._stream_waiting > 0 and waited < 0.2:
@@ -843,7 +1099,21 @@ class Pipeline:
                         if mt_use is None or gen != self._gen or target != self.args.to:
                             continue
                         mt_use.target = self.args.to
-                        zh = mt_use(text)
+                        cached = self._fast_done.get(sseq)
+                        # A confirmation already running when the final arrived
+                        # may have completed while we waited for the lock.
+                        if mt_use is self.mt:
+                            zh = self._reuse_translation(cached, text)
+                        # A late period alone must not change the translation.
+                        # Validate a provisional result with the same complete
+                        # words, using serial decoding without any draft bias.
+                        if (not zh and mt_use is self.mt and isinstance(cached, _PreviewOnly)
+                                and not cached.rejected and not cached.confirmed
+                                and cached[0] != text and self._same_source(cached[0], text)):
+                            original = cached[0]
+                            zh = self._reuse_translation((original, self._translate(mt_use, original, sseq)), text)
+                        if not zh:
+                            zh = self._translate(mt_use, text, sseq)
             except Exception as e:
                 print(f'[mt] 出错: {type(e).__name__}', flush=True)
                 zh = None
@@ -855,7 +1125,7 @@ class Pipeline:
                     if self.mt_fast is not None and self.mt_fast is not self.mt:
                         with self._gpu_lock:
                             self.mt_fast.target = self.args.to
-                            zh = self.mt_fast(text)
+                            zh = self._translate(self.mt_fast, text, sseq)
                 except Exception as e:
                     print(f'[mt-retry] 失败: {e}', flush=True)
                     zh = None
@@ -886,13 +1156,22 @@ class Pipeline:
     def change_target(self, language):
         """不重开音频或重置句号。旧语言的结果不能覆盖切换后的字幕。"""
         with self._session:
+            preview = self._preview_source
             self.args.to = language
             self._latest = self._inflight = None
             self._fast_done.clear()
+            self._prior_clause.clear()
             self._mt_committed = ''
+            self._preview_source = None
             self._pend_gen += 1
             for seq, text in list(self._recent.items()):
                 self.sent_q.put((text, seq, self._gen, language))
+            # The recognizer may be paused. Re-tag the live slot now so it
+            # accepts the new language without waiting for a source change.
+            if (self.running and preview and preview[:3] ==
+                    (self._gen, self._sseq + 1, self._pend_gen - 1)):
+                self.ui_q.put(('pen', preview[-1], self._pend_gen, self._sseq + 1))
+                self._follow(preview[-1])
 
     def switch_asr(self, spec):
         """Stop the previous session before changing the recognition model."""

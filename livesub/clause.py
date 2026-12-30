@@ -25,6 +25,11 @@ def choose_break(words):
         before = lower[i - 1]
         if before in {'later', 'early', 'carry', 'go', 'keep', 'move', 'hold'} and lower[i] == 'on':
             return False
+        # A partitive needs its complement, even near the length cap.
+        if lower[i] == 'of' and before in {
+                'all', 'both', 'each', 'either', 'neither', 'none', 'most',
+                'many', 'few', 'half', 'rest', 'lot', 'part', 'much', 'out'}:
+            return False
         return (before and before not in _OPEN and before not in _NUMBER and not before[-1].isdigit()
                 and not (words[i-1][:1].isupper() and words[i][:1].isupper()))
 
@@ -48,3 +53,77 @@ def choose_break(words):
     if len(words) >= 24:
         return next((i for i in range(23, 13, -1) if safe(i)), 24)
     return 0
+
+
+# Pause policy for a monotonic stream of English wordpieces.
+_SUBORDINATE = _CONDITION | {'although', 'though', 'when', 'while', 'because', 'before', 'after'}
+_UNFINISHED = _OPEN | _NUMBER | set(
+    'never no either neither nor all each both more most very such really still just only '
+    'whom how why than also minus plus negative positive point un dis mis non anti'.split())
+_QUESTION = {'why', 'how', 'what', 'who', 'where', 'when', 'which', 'whose'}
+_FINITE = _AUX - {'been', 'being', 'be'}
+_COMPLEMENT = set(
+    'want wants wanted need needs needed think thinks thought know knows knew '
+    'believe believes feel feels felt hope wish remember see expect said'.split())
+
+
+def expects_complement(tail):
+    return tail in _AUX or tail in {'no', 'not', 'never'} or tail.endswith(("n't", "n’t"))
+
+
+def pause_ready(text, age, silence):
+    """Check elapsed time since the last token and sample-based trailing quiet.
+
+    A real pause can confirm a stable clause after two 160 ms hops. In a
+    noisy room require a much longer token gap. The caller retains the
+    original 1.75 s fallback and the longer introductory-phrase timeout.
+    """
+    if age < .36 or (silence < .56 and age < 1.44):
+        return False
+    if not text or text.endswith((':', '-', '…')):
+        return False
+    # Allow an abbreviated ending or a decimal to settle, but not during
+    # the ordinary short pause before a surname or unit.
+    if text.endswith('.'):
+        return silence >= 1.12 and age >= .65
+    words = text.lower().replace('’', "'").split()
+    if not words:
+        return False
+    first = int(len(words) > 1 and words[0] in {'and', 'but', 'so'})
+    # A condition or introductory clause may be followed by a long pause.
+    if words[first] in _SUBORDINATE and ',' not in text:
+        return False
+    last = words[-1].rstrip(',')
+    normal = silence >= .85 and age >= .45
+    # "Do this" and "like that" can end a sentence. A determiner usually
+    # needs its noun. Allow a one-word reply at the old silence threshold.
+    if len(words) == 1 and last in _SUBJECT:
+        return normal
+    object_end = (last in {'this', 'that'} and len(words) > 1
+                  and words[-2] in _PREP | {'like', 'do'})
+    if last in _AUX:
+        return silence >= 1.12 and age >= .65
+    if (not last or last[-1].isdigit() or last.endswith("n't")
+            or (last in _UNFINISHED and not object_end)):
+        return False
+    if normal:
+        return True
+
+    # Don't let a question mark arrive after an accelerated commit. A
+    # leading subordinate clause ("When ..., I ...") is not an inversion.
+    if words[first] in _SUBORDINATE:
+        first = next(i + 1 for i, word in enumerate(words) if ',' in word)
+    if first >= len(words) or words[first].split("'")[0] in _FINITE:
+        return False
+    if any(w.split("'")[0] in _QUESTION for w in words[first:]):
+        return False
+
+    # Avoid partial words and names. A capitalised noun such as United
+    # should not count as a predicate just because it ends with "ed".
+    raw = text.split()
+    if (len(words) < 3 or text.endswith(',') or last in _COMPLEMENT
+            or not last.isalpha() or len(last) < 4 or raw[-1][0].isupper()):
+        return False
+    return any(w in _FINITE or w.endswith(("'s", "'re", "'ve", "'ll", "n't"))
+               or (len(w) > 4 and w.endswith('ed') and raw[i].islower())
+               for i, w in enumerate(words[:-1]) if i >= first)
